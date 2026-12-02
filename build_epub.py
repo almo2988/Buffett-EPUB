@@ -102,8 +102,14 @@ SUBTOC = {'owners1999': [r'^PURCHASE-ACCOUNTING ADJUSTMENTS$'],
           'owners1996': [r'^PURCHASE-ACCOUNTING ADJUSTMENTS$'],
           '2014': [r'Past, Present and Future', r'Vice Chairman']}
 ESSAYS = {'2014'}
-# Descriptions (alt text) of the photographs in the PDFs, by (slug, page).
-PHOTOS = {('2014', 22): 'Photograph: Warren Buffett, in a red jacket, with Berkshire\u2019s home-office staff'}
+# Descriptions (alt text) of the pictures in the PDFs, by (slug, n-th picture of the chapter).
+PHOTOS = {('2010', 1): 'Facsimile of a typewritten letter from Ernest Buffett to \u201cFred & Catherine\u201d about the '
+                       '$1,000 cash reserve he set aside for them, signed \u201cDad\u201d',
+          ('2013', 1): 'Photograph: Warren Buffett, seated, with Berkshire\u2019s home-office staff at their Christmas lunch',
+          ('2014', 1): 'Photograph: Warren Buffett, in a red jacket, with Berkshire\u2019s home-office staff',
+          ('2015', 1): 'Photograph: Warren Buffett, in a red jacket, with the 25 members of Berkshire\u2019s home-office '
+                       'staff at last year\u2019s Christmas lunch',
+          ('2015', 2): 'Photograph: this year\u2019s Christmas lunch, with the same 25 people in the same positions'}
 MAX_TABLE_CHARS = 50   # wider tables (in characters), or 5+ columns, become images
 MAX_IMAGE_ROWS = 25    # ...unless they are this tall; then an image would be unreadable
 
@@ -1582,9 +1588,10 @@ def chapter_html(ch, images):
         elif t == 'sep':
             parts.append('<p class="sep">*\u2003*\u2003*</p>')
         elif t == 'img':
-            name = f'{slug}-photo{sum(n.startswith(slug + "-photo") for n in images) + 1}.jpg'
+            nth = sum(n.startswith(slug + '-photo') for n in images) + 1
+            name = f'{slug}-photo{nth}.jpg'
             images[name] = photo_bytes(*b['src'])
-            alt = PHOTOS.get((slug, b['page'] + 1), 'Photograph')
+            alt = PHOTOS.get((slug, nth), 'Photograph')
             parts.append(f'<div class="photo"><img src="../images/{name}" alt="{esc(alt)}"/></div>')
         elif t == 'sig':
             lines = '<br/>'.join(esc(x) for x in b['lines'])
@@ -1792,9 +1799,11 @@ def check(chapters, docs, sources, paths):
             run = src[i1:i2]
             if op == 'equal' or not run or ''.join(run) == ''.join(out[j1:j2]):
                 continue                       # identical, or the same letters split differently
+            if set(run) == {'o'}:
+                continue                       # a list bullet typed as the letter o; the chapter has a real bullet
             if ' ' + ' '.join(run) + ' ' not in o_join and \
                     Counter(run) - Counter(w for j, w in added if abs(j - j1) < 150):
-                missing.append(' '.join(run))
+                missing.append(f'({len(run)} words) ' + ' '.join(run) if len(run) > 20 else ' '.join(run))
             else:
                 moved += len(run)              # footnotes, stacked table headings
         photos, shown = source_photos(paths[ch['slug']]), doc.count('<div class="photo">')
