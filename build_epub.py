@@ -280,7 +280,7 @@ def join_lines(lines_tokens):
 # --------------------------------------------------------------------------
 
 UNIT_RE = re.compile(r'\((?:in |dollars in )?\$? ?(?:millions|thousands|billions)\)|\(\d+s omitted\)')
-NUM_RE = re.compile(r'^(\$\s?)?\(?\$?\s?[\d,]*\.?\d+\)?%?(\s?\*{1,3})?$|^N/A$|^[\u2014\u2013-]$|^\(\d\)-\(\d\)$|^\(\d\)$')
+NUM_RE = re.compile(r'^(\$\s?)?\(?\$?\s?[\d,]*\.?\d+\)?%?(\s?\*{1,3}|(\(\w\))+)?$|^N/A$|^[\u2014\u2013-]$|^\(\d\)-\(\d\)$|^\(\d\)$')
 YEAR_RE = re.compile(r'^(19|20)\d\d\b')
 
 
@@ -372,12 +372,22 @@ def build_columns(rows, gap):
         else:
             numcols.append([a, b])
 
+    def slot(a, b):
+        if not any(min(b, c1) - max(a, c0) > 0 for c0, c1 in numcols):
+            return sum(1 for c0, c1 in numcols if c1 <= a)
+    texts = {}   # text columns between the figures: slot -> where it starts
+    for a, b, _ in (s for r in rows for s in r):
+        if slot(a, b) is not None:
+            texts[slot(a, b)] = min(texts.get(slot(a, b), a), a)
+
     def home(seg):
         a, b, toks = seg
         for k, (c0, c1) in enumerate(numcols):
             if min(b, c1) - max(a, c0) > 0:
+                if k + 1 in texts and b > texts[k + 1] and not is_num(plain(toks)):
+                    return ('t', k + 1)   # a label typed across the figures into the text column after them
                 return ('n', k)
-        return ('t', sum(1 for c0, c1 in numcols if c1 <= a))
+        return ('t', slot(a, b))
 
     keys = {}
     for r in rows:
@@ -396,7 +406,8 @@ def build_columns(rows, gap):
                 c.append((' ', ''))
             c.extend(seg[2])
         out.append([merge(c) for c in cells])
-    return [keys[k] for k in order], out
+    # a figure column spans its figures, not a long label that strays into it
+    return [tuple(numcols[k[1]]) if k[0] == 'n' else keys[k] for k in order], out
 
 
 def header_rows(fragments, colspans):
@@ -522,15 +533,59 @@ def pre_bullet(line):
 
 
 def pre_numbered(line):
-    return re.match(r'\s{3,6}(\(\d+\))\s+\S', ltext(line))
+    """A numbered or lettered item's marker: (1), (a), 1. or 1)."""
+    return re.match(r'\s*(\(\d{1,2}\)|\([a-z]\)|\d{1,2}[.)])\s+\S', ltext(line))
+
+
+def pre_marker(line):
+    """(lead of the marker, column of the item's text, marker) of a list item's first line, else None."""
+    b, n = pre_bullet(line), pre_numbered(line)
+    if b:
+        return len(b.group(1)), b.end() - 1, '•'
+    if n:
+        return n.start(1), n.end() - 1, n.group(1)
+    return None
+
+
+def lead_of(line):
+    t = ltext(line)
+    return len(t) - len(t.lstrip())
+
+
+PRE_DATE = re.compile(r'(January|February|March|April|May|June|July|August|September|October|'
+                      r'November|December) \d{1,2}, ?\d{4}')
+
+
+def pre_note_columns(chunk):
+    """Notes typed in two columns ("(1) ...    (3) ..." / "(2) ...    (4) ..."):
+    the lines of the left column, then those of the right one; else None."""
+    m = re.match(r'\s*\(\d\) .*?\S {3,}(?=\(\d\) )', ltext(chunk[0]))
+    if not m or not pre_numbered(chunk[0]) or any(ltext(ln)[m.end() - 1:m.end()].strip() for ln in chunk):
+        return None
+    return [ln[:m.end()] for ln in chunk if ltext(ln[:m.end()]).strip()] + \
+           [ln[m.end():] for ln in chunk if ltext(ln[m.end():]).strip()]
+
+
+def pre_heading(chunk):
+    """A section heading: a chunk of its own at the margin, in bold (it may
+    wrap) or a single short line underlined (italics) or, in 1977, untyped."""
+    texts = [ltext(ln) for ln in chunk]
+    styles = {st for ln in chunk for c, st in ln if c.strip()}
+    if any(t.startswith(' ') for t in texts):
+        return False
+    if all('b' in st for st in styles):
+        return len(chunk) == 1 or len(chunk) == 2 and not texts[0].rstrip().endswith(('.', ':'))
+    t = texts[0].strip()
+    return (len(chunk) == 1 and (styles == {'i'} or styles == {''}) and len(t) <= 60
+            and re.match(r'[A-Z0-9]', t) and not t.startswith('Source:') and not PRE_DATE.fullmatch(t)
+            and (not re.search(r'[.,;:]$', t) or bool(ABBREV_RE.search(t[:-1]))))
 
 
 def pre_tabular(line):
     t = ltext(line)
-    if pre_bullet(line):
+    if pre_bullet(line) or t.lstrip().startswith('Source:'):
         return False
-    return bool(re.search(r'\.{4,}|-{4,}|={4,}', t) or re.search(r'\S {3,}\S', t.strip())
-                or len(t) - len(t.lstrip()) >= 12)
+    return bool(re.search(r'\.{4,}|-{4,}|={4,}', t) or re.search(r'\S {3,}\S', t.strip()))
 
 
 def parse_pre(raw):
@@ -559,38 +614,69 @@ def pre_blocks(pre):
     if cur:
         chunks.append(cur)
 
-    for chunk in chunks:
+    def tabular(chunk):
+        return sum(map(pre_tabular, chunk)) >= max(1, len(chunk) / 2) or \
+            any(re.fullmatch(r'\s*[-=][-= ]{3,}', ltext(ln)) for ln in chunk)
+
+    k = 0
+    while k < len(chunks):
+        chunk = chunks[k]
+        k += 1
         texts = [ltext(ln) for ln in chunk]
         first = texts[0].strip()
         if all(re.fullmatch(r'\s*(\*\s*){3,}', t) for t in texts):
             blocks.append({'t': 'sep'})
         elif any(re.search(r'Warren E\. Buffett|Chairman of the Board', t) for t in texts) and \
-                any(len(t) - len(t.lstrip()) >= 20 for t in texts):
-            left = [t[:30].strip() for t in texts if t[:30].strip()]
-            right = [t[30:].strip() for t in texts if t[30:].strip()]
+                lead_of(chunk[0]) >= 20:
+            # The name and title are typed at the right, the date (if any) at
+            # the left, sometimes on the same line; the chunk ends at a line
+            # that is neither.
+            col = min(lead_of(ln) for ln in chunk if lead_of(ln) >= 20)
+            n = 0
+            while n < len(texts) and (lead_of(chunk[n]) >= col - 2 or PRE_DATE.fullmatch(texts[n][:col].strip())):
+                n += 1
+            if n < len(chunk):
+                chunks.insert(k, chunk[n:])
+            left = [t[:col].strip() for t in texts[:n] if t[:col].strip()]
+            right = [t[col:].strip() for t in texts[:n] if t[col:].strip()]
             blocks.append({'t': 'sig', 'date': ' '.join(left), 'lines': right})
+        elif len(chunk) == 1 and PRE_DATE.fullmatch(first):
+            if blocks and blocks[-1]['t'] == 'sig' and not blocks[-1]['date']:
+                blocks[-1]['date'] = first   # the date typed below the signature
+            else:   # the date at the top of the letter, typed at the right
+                blocks.append({'t': 'sig', 'date': '', 'lines': [first]} if lead_of(chunk[0]) >= 20 else
+                              {'t': 'p', 'cls': 'noindent', 'tok': strip_tokens(chars_tokens(chunk[0]))})
         elif first.startswith('*'):
             tok = join_lines([chars_tokens(ln) for ln in chunk])
             m = re.match(r'(\*+)\s*', plain(tok))
             scope = blocks[-1] if blocks and blocks[-1]['t'] == 'table' else None
             notes.append({'marker': m.group(1), 'tok': strip_tokens(cut_prefix(tok, m.end())), 'scope': scope})
-        elif sum(map(pre_tabular, chunk)) >= max(1, len(chunk) / 2) or \
-                any(re.fullmatch(r'\s*[-=][-= ]{3,}', t) for t in texts):
+        elif pre_note_columns(chunk):
+            blocks.extend(pre_paragraphs(pre_note_columns(chunk)))
+        elif tabular(chunk) or (k < len(chunks) and tabular(chunks[k]) and all(lead_of(ln) >= 12 for ln in chunk)):
+            # (a heading set apart from the table below it by a blank line is part of it)
+            if len(chunk) > 1 and first and texts[-1].strip().startswith('Source:'):
+                chunks.insert(k, chunk[-1:])   # a source line typed right below the table
+                chunk = chunk[:-1]
             if blocks and blocks[-1]['t'] == 'table' and blocks[-1].get('src_lines'):
                 blocks[-1]['src_lines'] += [[]] + chunk
             else:
                 blocks.append({'t': 'table', 'src_lines': list(chunk)})
-        elif len(chunk) == 1 and not texts[0].startswith(' ') and \
-                all('b' in st for c, st in chunk[0] if c.strip()):
-            tok = strip_tokens(chars_tokens(chunk[0]))
-            if first.endswith(':'):
+        elif pre_heading(chunk):
+            tok = strip_tokens(chars_tokens([c for ln in chunk for c in ln + [(' ', '')]]))
+            if plain(tok).endswith(':'):
                 blocks.append({'t': 'p', 'cls': 'noindent', 'tok': tok})
             else:
-                blocks.append({'t': 'h2', 'tok': [(t, st.replace('b', '')) for t, st in tok]})
+                blocks.append({'t': 'h2', 'tok': [(t, st.replace('b', '').replace('i', '')) for t, st in tok]})
+        elif blocks and blocks[-1]['t'] == 'li' and not pre_marker(chunk[0]) and \
+                min(map(lead_of, chunk)) >= blocks[-1]['hang']:
+            # a further paragraph of a list item, typed at its hanging indent
+            blocks[-1]['paras'].append(join_lines([chars_tokens(ln) for ln in chunk]))
         else:
             blocks.extend(pre_paragraphs(chunk))
 
     for b in blocks:
+        b.pop('hang', None)
         if b['t'] == 'table':
             b.update(t='table', table=pre_table(b.pop('src_lines')))
     # a "Source: ..." line right below a table is a table caption, not body text
@@ -613,27 +699,35 @@ def cut_prefix(tokens, n):
 
 
 def pre_paragraphs(chunk):
-    paras = []
-    for ln in chunk:
-        lead = len(ltext(ln)) - len(ltext(ln).lstrip())
-        if not paras or pre_bullet(ln) or pre_numbered(ln) or 3 <= lead <= 6:
-            paras.append([ln])
+    """A chunk of typed prose -> paragraphs and list items. A paragraph starts
+    where a line is indented further than the one before it (a first-line
+    indent); a block indented as a whole runs on. A list item starts at its
+    marker: an indented one anywhere, a flush-left one at the top of the chunk
+    or below a sibling (an item's lines may wrap to the margin, so a marker
+    there is otherwise inline: "...in two ways: (1) its ..."); its other
+    lines, at its hanging indent or not, run on."""
+    paras = []   # [lines, pre_marker of the first line]
+    for k, ln in enumerate(chunk):
+        mk, lead = pre_marker(ln), lead_of(ln)
+        item = paras[-1][1] if paras else None
+        if not paras:
+            new = True
+        elif item:
+            new = bool(mk) and item[0] - 1 <= lead < item[1]
         else:
-            paras[-1].append(ln)
+            new = bool(mk) and lead > 0 or lead > lead_of(chunk[k - 1])
+        if new:
+            paras.append([[ln], mk])
+        else:
+            paras[-1][0].append(ln)
     out = []
-    for para in paras:
-        b, n = pre_bullet(para[0]), pre_numbered(para[0])
-        if b:
-            skip = b.end() - 1
-            tok = join_lines([chars_tokens(para[0][skip:])] + [chars_tokens(l) for l in para[1:]])
-            out.append({'t': 'li', 'marker': '\u2022', 'paras': [tok]})
-        elif n:
-            tok = join_lines([chars_tokens(para[0][n.end() - 1:])] + [chars_tokens(l) for l in para[1:]])
-            out.append({'t': 'li', 'marker': n.group(1), 'paras': [tok]})
+    for para, mk in paras:
+        if mk:
+            tok = join_lines([chars_tokens(para[0][mk[1]:])] + [chars_tokens(l) for l in para[1:]])
+            out.append({'t': 'li', 'marker': mk[2], 'paras': [tok], 'hang': mk[1]})
         else:
-            lead = len(ltext(para[0])) - len(ltext(para[0]).lstrip())
             tok = join_lines([chars_tokens(l) for l in para])
-            out.append({'t': 'p', 'cls': '' if lead else 'noindent', 'tok': tok})
+            out.append({'t': 'p', 'cls': '' if lead_of(para[0]) else 'noindent', 'tok': tok})
     return out
 
 
@@ -744,23 +838,51 @@ def pre_table(lines):
     texts = [ltext(ln) for ln in lines]
     rule = [bool(re.fullmatch(r'\s*[-=][-= ]*', t)) for t in texts]
     italic = [bool(t.strip()) and all('i' in st for c, st in ln if c.strip()) for t, ln in zip(texts, lines)]
-    # The letters set table headings in italics: the header is everything before
-    # the first plain (non-italic, non-rule) line.
-    first_data = next((k for k, t in enumerate(texts) if t.strip() and not rule[k] and not italic[k]), 0)
-    if not any(italic[:first_data]):
-        first_data = next((k for k, t in enumerate(texts) if re.search(r'\.{3,}|\d,\d{3}', t)), 0)
-    clean = [re.sub(r'(?<= )\.{2,}', lambda m: ' ' * len(m.group()), t) for t in texts]
+    # dot leaders, after a space or straight after the label ("1967.........."),
+    # or spaced (". . . ."), with a dot typed before them ("Company. ......")
+    # unless it ends an abbreviation ("Inc.", "Pfd.")
+    clean = [re.sub(r'(?<= )\.{2,}|\.{3,}|\.(?: \.){2,}|(?<=\w)\.(?= \.{2,})',
+                    lambda m: '.' if m.group() == '.' and re.search(r'\b[A-Za-z]{1,4}$', t[:m.start()])
+                    else ' ' * len(m.group()), t) for t in texts]
 
     def segments(k):
         segs = []
-        for m in re.finditer(r'\S+(?: \S+)*', clean[k]):
+        # a share count typed one space before the company name (and its note
+        # letter: "434,550 (a) Affiliated ...") is a cell of its own
+        for m in re.finditer(r'\d{1,3}(?:,\d{3})+(?= (?:\([a-z]\) +)?[A-Z])|\S+(?: \S+)*', clean[k]):
             chars = [(ch, st) for i, (ch, st) in enumerate(lines[k]) if m.start() <= i < m.end()]
-            segs.append((m.start(), m.end(), strip_tokens(chars_tokens(chars))))
+            toks = strip_tokens(chars_tokens(chars))
+            # a note mark after a figure, "29.7(2)", hangs out of the figure's column
+            mark = re.search(r'\d((?:\(\w\))+)$', plain(toks))
+            segs.append((m.start(), m.end() - (len(mark.group(1)) if mark and is_num(plain(toks)) else 0), toks))
         return tidy_segments(segs)
 
+    def figures(k):   # a row of figures, not a row of years or column numbers heading the columns
+        cells = [plain(s[2]).strip() for s in segments(k)]
+        return not italic[k] and any(is_num(c) and re.search(r'\d', c) and not re.fullmatch(r'\(\d\)', c)
+                                     for c in cells) and \
+            not all(re.fullmatch(r'(19|20)\d\d(\(\d\))?\*?', c) for c in cells)
+    # The header is what stands above the first row of figures and is set off as
+    # a heading: in italics (the typed underlining), or by a rule or a blank line
+    # below it; a unit caption ("(000s omitted)") under the rule is part of it.
+    top = next((k for k in range(len(lines)) if figures(k)), len(lines))
+    first_data = max([k + 1 for k in range(top) if italic[k] or rule[k] or not texts[k].strip()
+                      or UNIT_RE.fullmatch(texts[k].strip().lower())], default=0)
+
     data = [segments(k) for k in range(first_data, len(lines)) if texts[k].strip() and not rule[k]]
-    frags = [(a, b, k, toks) for k in range(first_data) if not rule[k] for a, b, toks in segments(k)]
-    t = assemble_table(data, frags, gap=0, indent_unit=2)
+    frags = stacked([(a, b, k, toks) for k in range(first_data) if not rule[k] for a, b, toks in segments(k)])
+    # a heading typed at the table's left margin heads the first column, however
+    # far it runs ("No. of Shares" over right-aligned share counts)
+    margin = min((s[0] for r in data for s in r), default=0)
+    frags = [(a, a + 1 if a <= margin + 2 else b, k, toks) for a, b, k, toks in frags]
+    t = assemble_table(data, frags, gap=0, indent_unit=2, text_only=True)
+    # a column of figures where one phrase stands in for some ("profit", "less
+    # than zero") is aligned as figures
+    for c in range(t.ncols):
+        cells = [plain(r[c]).strip() for r in t.rows if plain(r[c]).strip()]
+        nums = [x for x in cells if is_num(x) and not YEAR_RE.match(x)]
+        if len(set(cells) - set(nums)) == 1 and len(nums) >= 2:
+            t.numeric[c] = True
     # image source: the table exactly as typed, minus common indentation
     keep = list(lines)
     while keep and not ltext(keep[-1]).strip():
@@ -768,6 +890,42 @@ def pre_table(lines):
     lead = min(len(ltext(l)) - len(ltext(l).lstrip()) for l in keep if ltext(l).strip())
     t.raw = ('text', [l[lead:] for l in keep])
     return t
+
+
+def stacked(frags):
+    """Join a typed column heading that runs over several lines ("No. of" /
+    "Shares", "after Policy-" / "holder Dividends") into one fragment: a
+    fragment and the one on the next line that overlaps it, and nothing else,
+    when one of them lies within the other (a date over one of two columns,
+    "12/31/89" over "Market", heads both)."""
+    out = sorted(frags, key=lambda f: (f[2], f[0]))
+    over = lambda f, g: min(f[1], g[1]) > max(f[0], g[0])
+    within = lambda f, g: f[0] >= g[0] - 1 and f[1] <= g[1] + 1
+    k = 0
+    while k < len(out):
+        a0, a1, line, toks = out[k]
+        below = [g for g in out if g[2] == line + 1 and over(out[k], g)]
+        if len(below) == 1 and [f for f in out if f[2] == line and over(f, below[0])] == [out[k]] and \
+                (within(out[k], below[0]) or within(below[0], out[k])):
+            g = below[0]
+            out[out.index(g)] = (g[0], g[1], g[2], join_lines([toks, g[3]]))   # placed by its last line
+            del out[k]
+        else:
+            k += 1
+    return out
+
+
+def text_columns(rows):
+    """Columns of a typed table without figures: the runs of character
+    positions that some row's text covers."""
+    cols = []
+    for a, b in sorted((s[0], s[1]) for r in rows for s in r):
+        if cols and a <= cols[-1][1] + 1:
+            cols[-1][1] = max(cols[-1][1], b)
+        else:
+            cols.append([a, b])
+    cells = [[join_frag([s[2] for s in r if min(s[1], b) > max(s[0], a)]) for a, b in cols] for r in rows]
+    return [tuple(c) for c in cols], cells
 
 
 def tidy_segments(segs):
@@ -785,11 +943,15 @@ def tidy_segments(segs):
     return out
 
 
-def assemble_table(seg_rows, header_frags, gap, indent_unit, pos=None, rules=None):
+def assemble_table(seg_rows, header_frags, gap, indent_unit, pos=None, rules=None, text_only=False):
     """Turn rows of (x0, x1, tokens) segments into a Table. A label-only line
     that does not end in ':' is the first half of a wrapped label. With the
     (top, base) of each line and the page's rules, PDF tables also get their
-    subtotal/total rules and row grouping."""
+    subtotal/total rules and row grouping. text_only: a table without any
+    figures is split into columns by the gaps between its text (typed tables)."""
+    if text_only and not any(is_num(plain(s[2])) for r in seg_rows for s in r):
+        cols, cells = text_columns([r for r in seg_rows if r])
+        return Table(header_rows(header_frags, cols), cells, len(cols))
     rows, leads, spans, carry = [], [], [], None
     pos = pos or [(0, 0)] * len(seg_rows)
     for k, segs in enumerate(seg_rows):
