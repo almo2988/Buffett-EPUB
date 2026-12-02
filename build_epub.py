@@ -356,7 +356,11 @@ class Table:
         return too_wide and len(self.rows) <= MAX_IMAGE_ROWS
 
     def plain_text(self):
-        parts = [plain(t) for row in self.header for t, _, _ in row]
+        # in a typed table, the stub's heading first: it is read before the
+        # headings to its right, however low it stands
+        first = (lambda c1: c1 == 0) if getattr(self, 'typed', False) else (lambda c1: True)
+        parts = [plain(t) for row in self.header for t, c0, c1 in row if first(c1)] + \
+                [plain(t) for row in self.header for t, c0, c1 in row if not first(c1)]
         parts += [' '.join(plain(c) for c in r if plain(c).strip()) for r in self.rows]
         return ' / '.join(p.strip() for p in parts if p.strip())
 
@@ -437,7 +441,7 @@ def header_rows(fragments, colspans):
         if lone and top == top_line and hit == [0] and len(set(f[2] for f in fragments)) > 1:
             hit = list(range(n))   # a caption above the column headings
         elif per_line[top] == 1 and hit != [0] and (len(hit) > 1 or x0 < bounds[hit[0]][0] or x1 > bounds[hit[0]][1]
-                                                     or UNIT_RE.fullmatch(plain(toks).strip())
+                                                     or UNIT_RE.fullmatch(plain(toks).strip().lower())
                                                      or (apart and top == top_line)):
             # a heading alone over the figures that does not fit one column (or is
             # set apart above the other headings) spans
@@ -491,13 +495,14 @@ def join_frag(tok_lists):
 # --------------------------------------------------------------------------
 
 def pre_styled_lines(pre):
-    """Split <PRE> content into lines of (char, style) pairs. <U> (typewriter
-    underlining of titles) becomes italics; <FONT SIZE=-1> becomes small."""
+    """Split <PRE> content into lines of (char, style) pairs. <U> is 'u'
+    (pre_blocks reads it as italics, the typewriter underlining of titles,
+    except in tables); <FONT SIZE=-1> becomes small."""
     lines, cur, st = [], [], set()
     for part in re.split(r'(<[^>]*>)', pre):
         if part.startswith('<'):
             m = re.match(r'<\s*(/?)\s*([A-Za-z]+)', part)
-            flag = m and {'B': 'b', 'I': 'i', 'U': 'i', 'FONT': 'm'}.get(m.group(2).upper())
+            flag = m and {'B': 'b', 'I': 'i', 'U': 'u', 'FONT': 'm'}.get(m.group(2).upper())
             if flag:
                 (st.discard if m.group(1) else st.add)(flag)
             continue
@@ -597,7 +602,10 @@ def pre_blocks(pre):
     """Typewriter-style text (the inside of a <PRE>) -> blocks and footnotes."""
     blocks, notes = [], []
     chunks, cur = [], []
-    for ln in pre_styled_lines(pre):
+    typed = {}   # line as read (underlining as italics) -> as typed, for tables
+    for raw in pre_styled_lines(pre):
+        ln = [(ch, ''.join(sorted(set(st.replace('u', 'i'))))) for ch, st in raw]
+        typed[id(ln)] = raw
         if ltext(ln).strip():
             cur.append(ln)
         elif cur:
@@ -609,6 +617,19 @@ def pre_blocks(pre):
     def tabular(chunk):
         return sum(map(pre_tabular, chunk)) >= max(1, len(chunk) / 2) or \
             any(re.fullmatch(r'\s*[-=][-= ]{3,}', ltext(ln)) for ln in chunk)
+
+    def notes_below(chunk):
+        """Notes right below a table, "(1) ...", "(a) ...", each for a mark
+        typed in it ("$388(1)", "434,550 (a) Affiliated ...", a heading's
+        "Ownership(1)"), some in its rows of figures, as list items."""
+        if not (blocks and blocks[-1]['t'] == 'table' and pre_numbered(chunk[0])):
+            return None
+        lines = [ltext(ln) for ln in blocks[-1]['src_lines']]
+        marks = {m for t in lines for m in re.findall(r'\(\w\)', t)}
+        in_rows = {m for t in lines if re.search(r'\d', re.sub(r'\(\w\)', '', t)) for m in re.findall(r'\(\w\)', t)}
+        items = pre_paragraphs(pre_note_columns(chunk) or chunk)
+        if all(b['t'] == 'li' and b['marker'] in marks for b in items) and any(b['marker'] in in_rows for b in items):
+            return items
 
     k = 0
     while k < len(chunks):
@@ -643,6 +664,9 @@ def pre_blocks(pre):
             m = re.match(r'(\*+)\s*', plain(tok))
             scope = blocks[-1] if blocks and blocks[-1]['t'] == 'table' else None
             notes.append({'marker': m.group(1), 'tok': strip_tokens(cut_prefix(tok, m.end())), 'scope': scope})
+        elif notes_below(chunk):
+            notes += [{'marker': b['marker'], 'tok': join_frag(b['paras']), 'scope': blocks[-1]}
+                      for b in notes_below(chunk)]
         elif pre_note_columns(chunk):
             blocks.extend(pre_paragraphs(pre_note_columns(chunk)))
         elif tabular(chunk) or (k < len(chunks) and tabular(chunks[k]) and all(lead_of(ln) >= 12 for ln in chunk)):
@@ -670,7 +694,7 @@ def pre_blocks(pre):
     for b in blocks:
         b.pop('hang', None)
         if b['t'] == 'table':
-            b.update(t='table', table=pre_table(b.pop('src_lines')))
+            b.update(t='table', table=pre_table([typed.get(id(ln), ln) for ln in b.pop('src_lines')]))
     # a "Source: ..." line right below a table is a table caption, not body text
     for i, b in enumerate(blocks):
         if b['t'] == 'p' and i and blocks[i - 1]['t'] == 'table' and plain(b['tok']).startswith('Source:'):
@@ -687,6 +711,16 @@ def cut_prefix(tokens, n):
             continue
         out.append((t[n:], st))
         n = 0
+    return out
+
+
+def head_of(tokens, n):
+    """The first n characters of a token list."""
+    out = []
+    for t, st in tokens:
+        if n > 0:
+            out.append((t[:n], st))
+        n -= len(t)
     return out
 
 
@@ -1251,7 +1285,9 @@ def typeset(t):
 def pre_table(lines):
     texts = [ltext(ln) for ln in lines]
     rule = [bool(re.fullmatch(r'\s*[-=][-= ]*', t)) for t in texts]
-    italic = [bool(t.strip()) and all('i' in st for c, st in ln if c.strip()) for t, ln in zip(texts, lines)]
+    # headings are set off in italics or underlined ('u')
+    italic = [bool(t.strip()) and all('i' in st or 'u' in st for c, st in ln if c.strip())
+              for t, ln in zip(texts, lines)]
     # dot leaders, after a space or straight after the label ("1967.........."),
     # or spaced (". . . ."), with a dot typed before them ("Company. ......")
     # unless it ends an abbreviation ("Inc.", "Pfd.")
@@ -1283,42 +1319,91 @@ def pre_table(lines):
     first_data = max([k + 1 for k in range(top) if italic[k] or rule[k] or not texts[k].strip()
                       or UNIT_RE.fullmatch(texts[k].strip().lower())], default=0)
 
-    data = [segments(k) for k in range(first_data, len(lines)) if texts[k].strip() and not rule[k]]
-    frags = stacked([(a, b, k, toks) for k in range(first_data) if not rule[k] for a, b, toks in segments(k)])
+    # Underlining is a rule: under a heading, it is the rule below the
+    # headings; under a figure, the rule below that figure (a subtotal
+    # follows). Elsewhere it marks a title, in italics.
+    def body(seg):
+        a, b, toks = seg
+        under = is_num(plain(toks)) and all('u' in st for x, st in toks if x.strip())
+        return a, b, [(x, ''.join(sorted(set(st.replace('u', '' if under else 'i'))))) for x, st in toks], under
+    rows = [k for k in range(first_data, len(lines)) if texts[k].strip() and not rule[k]]
+    data = [[body(s) for s in segments(k)] for k in rows]
+    frags = stacked([(a, b, k, [(x, st.replace('u', '')) for x, st in toks])
+                     for k in range(first_data) if not rule[k] for a, b, toks in segments(k)],
+                    [k for k in range(first_data) if rule[k]])
     # a heading typed at the table's left margin heads the first column, however
     # far it runs ("No. of Shares" over right-aligned share counts)
     margin = min((s[0] for r in data for s in r), default=0)
     frags = [(a, a + 1 if a <= margin + 2 else b, k, toks) for a, b, k, toks in frags]
-    t = assemble_table(data, frags, gap=0, indent_unit=2, text_only=True)
+    # a unit caption typed alone below the column headings ("(000s omitted)"
+    # under their rules) stays below them, in a row of its own
+    last = max((f[2] for f in frags), default=0)
+    units = [f for f in frags if f[2] == last and sum(g[2] == last for g in frags) == 1
+             and any(g[2] < last for g in frags) and UNIT_RE.fullmatch(plain(f[3]).strip().lower().replace("'", ''))]
+    t = assemble_table([[s[:3] for s in r] for r in data], [f for f in frags if f not in units],
+                       gap=0, indent_unit=2, text_only=True)
+    if units:
+        t.header += header_rows(units, t.extents)
+    # A line of dashes (or of equals signs, often under a total) under figures
+    # is a rule below them: a subtotal or total follows.
+    row_of = {rows[i]: r for r, src in enumerate(t.lines) for i in src}
+
+    def ruled(r, a, b, kind):
+        for c, (c0, c1) in enumerate(t.extents):
+            if min(b, c1) - max(a, c0) > 0.5 * min(b - a, c1 - c0):
+                t.rules.setdefault(r, {})[c] = max(kind, t.rules.get(r, {}).get(c, 0))
+    for k in range(first_data, len(lines)):
+        above = [j for j in rows if j < k]
+        if rule[k] and above:
+            for m in re.finditer(r'[-=]+', texts[k]):
+                ruled(row_of[above[-1]], m.start(), m.end(), 2 if '=' in m.group() else 1)
+    for k, segs in zip(rows, data):
+        for a, b, _, under in segs:
+            if under:
+                ruled(row_of[k], a, b, 1)
+    # a year with a word on it ("1981 (Rev.)", "1983 (Estimated)") stays on one
+    # line, as the plain years beside it do; so does a rate with a fraction ("9 1/4%")
+    for r in t.rows:
+        for c in range(t.ncols):
+            if re.fullmatch(r'(19|20)\d\d \([\w.]+\)' if c == 0 else r'\d+ \d/\d%', plain(r[c]).strip()):
+                r[c] = [(x.replace(' ', ' '), st) for x, st in r[c]]
     # a column of figures where one phrase stands in for some ("profit", "less
-    # than zero") is aligned as figures
+    # than zero") is aligned as figures; so are rates with a fraction ("9 1/4%")
+    # and, beside the labels, years ("Year of Purchase")
     for c in range(t.ncols):
         cells = [plain(r[c]).strip() for r in t.rows if plain(r[c]).strip()]
-        nums = [x for x in cells if is_num(x) and not YEAR_RE.match(x)]
-        if len(set(cells) - set(nums)) == 1 and len(nums) >= 2:
+        nums = [x for x in cells if is_num(x) and not YEAR_RE.match(x) or re.fullmatch(r'\d+\s\d/\d%', x)]
+        if len(set(cells) - set(nums)) == 1 and len(nums) >= 2 or cells and len(nums) == len(cells):
+            t.numeric[c] = True
+        elif c and len(cells) >= 2 and all(re.fullmatch(r'(19|20)\d\d', x) for x in cells):
             t.numeric[c] = True
     # image source: the table exactly as typed, minus common indentation
     keep = list(lines)
     while keep and not ltext(keep[-1]).strip():
         keep.pop()
     lead = min(len(ltext(l)) - len(ltext(l).lstrip()) for l in keep if ltext(l).strip())
-    t.raw = ('text', [l[lead:] for l in keep])
+    t.raw = ('text', [[(ch, st.replace('u', 'i')) for ch, st in l[lead:]] for l in keep])
+    t.typed = True   # see table_html and plain_text
     return t
 
 
-def stacked(frags):
+def stacked(frags, rules=()):
     """Join a typed column heading that runs over several lines ("No. of" /
     "Shares", "after Policy-" / "holder Dividends") into one fragment: a
-    fragment and the one on the next line that overlaps it, and nothing else,
-    when one of them lies within the other (a date over one of two columns,
-    "12/31/89" over "Market", heads both)."""
+    fragment and the nearest one below that overlaps it (short of a rule
+    line), and nothing else, when one of them lies within the other (a date
+    over one of two columns, "12/31/89" over "Market", heads both). A column
+    number may stand a line above its heading: "(2)" / - / "Average Float"."""
     out = sorted(frags, key=lambda f: (f[2], f[0]))
     over = lambda f, g: min(f[1], g[1]) > max(f[0], g[0])
     within = lambda f, g: f[0] >= g[0] - 1 and f[1] <= g[1] + 1
     k = 0
     while k < len(out):
         a0, a1, line, toks = out[k]
-        below = [g for g in out if g[2] == line + 1 and over(out[k], g)]
+        nxt = min((g[2] for g in out if g[2] > line and over(out[k], g)), default=None)
+        if nxt is not None and any(line < r < nxt for r in rules):
+            nxt = None
+        below = [g for g in out if g[2] == nxt and over(out[k], g)]
         if len(below) == 1 and [f for f in out if f[2] == line and over(f, below[0])] == [out[k]] and \
                 (within(out[k], below[0]) or within(below[0], out[k])):
             g = below[0]
@@ -1365,40 +1450,46 @@ def assemble_table(seg_rows, header_frags, gap, indent_unit, pos=None, rules=Non
     figures is split into columns by the gaps between its text (typed tables)."""
     if text_only and not any(is_num(plain(s[2])) for r in seg_rows for s in r):
         cols, cells = text_columns([r for r in seg_rows if r])
-        return Table(header_rows(header_frags, cols), cells, len(cols))
-    rows, leads, spans, carry = [], [], [], None
+        t = Table(header_rows(header_frags, cols), cells, len(cols))
+        t.extents, t.lines = cols, [[k] for k, r in enumerate(seg_rows) if r]
+        return t
+    rows, leads, spans, src, carry = [], [], [], [], None   # src: the seg_rows each row is made of
     pos = pos or [(0, 0)] * len(seg_rows)
     for k, segs in enumerate(seg_rows):
         if not segs:
             continue
-        lead, span = segs[0][0], pos[k]
+        lead, span, made = segs[0][0], pos[k], [k]
         if carry:
             if not is_num(plain(segs[0][2])):
                 segs = [(segs[0][0], segs[0][1], join_frag([carry[1][0][2], segs[0][2]]))] + segs[1:]
-                lead, span = carry[0], (carry[2][0], span[1])
+                lead, span, made = carry[0], (carry[2][0], span[1]), carry[3] + made
             else:
                 rows.append(carry[1])
                 leads.append(carry[0])
                 spans.append(carry[2])
+                src.append(carry[3])
             carry = None
         numeric = any(is_num(plain(s[2])) for s in segs)
         if (not numeric and len(segs) == 1 and k < len(seg_rows) - 1
                 and not plain(segs[0][2]).rstrip().endswith(':')):
-            carry = (lead, segs, span)
+            carry = (lead, segs, span, made)
             continue
         rows.append(segs)
         leads.append(lead)
         spans.append(span)
+        src.append(made)
     if carry:
         rows.append(carry[1])
         leads.append(carry[0])
         spans.append(carry[2])
+        src.append(carry[3])
     cols, cells = build_columns(rows, gap)
     text_leads = [l for r, l in zip(rows, leads) if not is_num(plain(r[0][2]))]
     base = min(text_leads, default=0)
     indents = [min(3, round((l - base) / indent_unit)) if not is_num(plain(r[0][2])) else 0
                for r, l in zip(rows, leads)]
     t = Table(header_rows(header_frags, cols), cells, len(cols), indents)
+    t.extents, t.lines = cols, src
     if rules is not None:
         t.mark_layout(spans, cols, rules)
     return t
@@ -2128,8 +2219,9 @@ def parse_pdf(path):
 # Footnotes: link each note to its marker(s) in the text
 # --------------------------------------------------------------------------
 
-def link_marker(tokens, marker, fid, refs):
-    """Turn occurrences of `marker` attached to text into note references."""
+def link_marker(tokens, marker, fid, refs, lead=False):
+    """Turn occurrences of `marker` attached to text into note references
+    (lead: also one that begins the text, "(a) Affiliated ..." in a table)."""
     out, found = [], 0
     pat = re.compile(r'(?<![*\s])\s?' + re.escape(marker) + r'(?!\*)')
     for t, st in tokens:
@@ -2138,7 +2230,7 @@ def link_marker(tokens, marker, fid, refs):
             continue
         pos = 0
         for m in pat.finditer(t):
-            if m.start() == 0 and not out:
+            if m.start() == 0 and not out and not lead:
                 continue
             refs.append(fid)
             out.append((t[pos:m.start() + len(m.group()) - len(marker)], st))
@@ -2165,7 +2257,7 @@ def link_notes(slug, blocks, notes):
                 for i, (toks, c0, c1) in enumerate(row):
                     yield row, (i, c0, c1)
 
-    def apply(b, marker, fid, refs, once):
+    def apply(b, marker, fid, refs, once, lead=False):
         n = 0
         for holder, key in fields(b):
             if isinstance(key, tuple):
@@ -2173,7 +2265,7 @@ def link_notes(slug, blocks, notes):
                 new, k = link_marker(holder[i][0], marker, fid, refs)
                 holder[i] = (new, c0, c1)
             else:
-                new, k = link_marker(holder[key], marker, fid, refs)
+                new, k = link_marker(holder[key], marker, fid, refs, lead)
                 holder[key] = new
             n += k
             if once and n:
@@ -2190,7 +2282,7 @@ def link_notes(slug, blocks, notes):
         if isinstance(scope, dict):
             scope['table'].notes.append(n)
             if not scope['table'].wide:   # image tables get their links below the image
-                apply(scope, n['marker'], n['id'], n['refs'], once=False)
+                apply(scope, n['marker'], n['id'], n['refs'], once=False, lead=True)
             continue
         if not n['marker']:   # nothing in the text to link it from
             continue
@@ -2356,6 +2448,7 @@ table.data td.ind3 { padding-left: 2.8em; }
 table.data td.rule1 { border-bottom: 1px solid #555; }
 table.data td.rule2 { border-bottom: 3px double #555; }
 table.data tr.gap td { padding-top: 0.7em; }
+table.data span.hang { display: inline-block; width: 0; white-space: nowrap; text-align: left; }
 div.tableimg { text-align: center; margin: 0.8em 0; }
 div.tableimg img { max-width: 100%; }
 div.photo { text-align: center; margin: 1.2em 0; page-break-inside: avoid; }
@@ -2383,8 +2476,21 @@ def xhtml(title, body, css='style.css'):
             f'</head>\n<body>\n{body}\n</body>\n</html>\n')
 
 
+MARK_TAIL = re.compile(r'\d(\s?(?:\(\w\)|\*{1,3})+)$')   # the note mark(s) after a figure
+
+
 def table_html(t):
+    # In a typed table (t.typed) a figure's note mark hangs to the right of its
+    # column, so that the digits line up: the column is padded by the widest
+    # mark, and each mark is set in a box of no width.
+    hang = {c: max((len(m.group(1)) for r in t.rows for m in [MARK_TAIL.search(plain(r[c]))] if m), default=0)
+            for c in range(t.ncols) if getattr(t, 'typed', False) and t.numeric[c]}
     out = ['<table class="data">']
+    # the rule goes under the column headings, so above a unit caption typed below them
+    ruled = len(t.header) - 1
+    if ruled and all(UNIT_RE.fullmatch(plain(x).strip().lower().replace("'", '')) for x, _, _ in t.header[-1]
+                     if plain(x).strip()):
+        ruled -= 1
     if t.header:
         out.append('<thead>')
         for k, row in enumerate(t.header):
@@ -2392,8 +2498,10 @@ def table_html(t):
             for toks, c0, c1 in row:
                 span = f' colspan="{c1 - c0 + 1}"' if c1 > c0 else ''
                 cls = (['stub'] if c0 == 0 and c1 == 0 and not t.numeric[0] else []) + \
-                      (['last'] if k == len(t.header) - 1 and plain(toks).strip() else [])   # rule under headings only
+                      (['last'] if k == ruled and plain(toks).strip() else [])   # rule under headings only
                 cls = f' class="{" ".join(cls)}"' if cls else ''
+                if hang.get(c1):   # centred over the figures, not their marks
+                    cls += f' style="padding-right: {0.45 + 0.4 * hang[c1]:.2f}em"'
                 cells.append(f'<th{span}{cls}>{to_html(toks)}</th>')
             out.append('<tr>' + ''.join(cells) + '</tr>')
         out.append('</thead>')
@@ -2407,7 +2515,13 @@ def table_html(t):
             attr = f' class="{" ".join(cls)}"' if cls else ''
             if is_num(plain(toks)):   # "$   965" is aligned type; in a cell it is "$965"
                 toks = merge([(re.sub(r'^\$\s+', '$', x) if k == 0 else x, st) for k, (x, st) in enumerate(toks)])
-            cells.append(f'<td{attr}>{to_html(toks)}</td>')
+            mark = []
+            if hang.get(c):
+                attr += f' style="padding-right: {0.45 + 0.4 * hang[c]:.2f}em"'
+                m = MARK_TAIL.search(plain(toks))
+                if m:
+                    mark, toks = cut_prefix(toks, m.start(1)), head_of(toks, m.start(1))
+            cells.append(f'<td{attr}>{to_html(toks)}' + (f'<span class="hang">{to_html(mark)}</span>' if mark else '') + '</td>')
         out.append(('<tr class="gap">' if r in t.gaps else '<tr>') + ''.join(cells) + '</tr>')
     out.append('</tbody>\n</table>')
     return '\n'.join(out)
