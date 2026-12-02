@@ -1228,7 +1228,8 @@ def parse_pdf(path):
             segs = pdf_segments(l, 30)
             first = plain(segs[0][2]).strip()
             return l['x0'] > right or (DATE_RE.match(first) and (len(segs) == 1 or segs[1][0] > right))
-        if len(chunk) <= 4 and all(map(sig_line, chunk)) and any(l['x1'] > right + 40 for l in chunk):
+        if len(chunk) <= 4 and all(map(sig_line, chunk)) and any(l['x1'] > right + 40 for l in chunk) and \
+                not (centered and t.startswith('(')):   # a centred '(End of commercial)' is no signature
             date, names = [], []
             for l in chunk:
                 segs = pdf_segments(l, 30)
@@ -1255,7 +1256,7 @@ def parse_pdf(path):
                 mark = first['words'][0]['text']
                 ls = [dict(first, words=first['words'][1:], x0=first['words'][1]['x0'])] + ls[1:]
                 out.append({'t': 'li', 'marker': mark, 'paras': [ls], 'indent': ls[0]['x0'], 'pages': {pno},
-                            'mx': first['x0']})
+                            'mx': first['x0'], 'R': R})
                 continue
             indented = ls[0]['x0'] > (ls[1]['x0'] if len(ls) > 1 else L) + 8
             out.append({'t': 'p', 'cls': ' '.join(c for c in ('' if indented else 'noindent', small) if c),
@@ -1299,6 +1300,20 @@ def parse_pdf(path):
                     # an indented paragraph right after a list item belongs to that item;
                     # indented well beyond the item's text, it is a quotation
                     x0 = min(b.get('x0', 0), b['lines'][0]['x0']) if b['t'] == 'p' else 0
+                    item = next((m for m in reversed(blocks) if m['t'] == 'li'), None)
+                    x0 += item['R'] - R if item else 0   # (a page can sit a little left or right)
+                    # ...also after a centred line or a '* * *' inside the item, when the
+                    # text then resumes at the item's (indented) margin
+                    k = len(blocks)
+                    while k > 1 and (blocks[k - 1]['t'] == 'sep' or blocks[k - 1].get('cls') == 'center'):
+                        k -= 1
+                    if (b['t'] == 'p' and k < len(blocks) and blocks[k - 1]['t'] == 'li'
+                            and blocks[k - 1]['indent'] > L + 12 and x0 >= blocks[k - 1]['indent'] - 4):
+                        for m in blocks[k:]:
+                            blocks[k - 1]['paras'].append(m.get('lines', []))
+                            kind = 'seps' if m['t'] == 'sep' else 'centers'
+                            blocks[k - 1].setdefault(kind, set()).add(len(blocks[k - 1]['paras']) - 1)
+                        del blocks[k:]
                     if b['t'] == 'p' and blocks and blocks[-1]['t'] == 'li' and x0 >= blocks[-1]['indent'] - 4:
                         blocks[-1]['paras'].append(b['lines'])
                         if x0 >= blocks[-1]['indent'] + 20:
@@ -1318,11 +1333,13 @@ def parse_pdf(path):
             b.pop('open', None)
         text = [b for b in blocks if b['t'] != 'img']
         if text and text[-1]['t'] in ('p', 'li'):
-            last_line = (text[-1]['lines'] if text[-1]['t'] == 'p' else text[-1]['paras'][-1])[-1]
+            ls = text[-1]['lines'] if text[-1]['t'] == 'p' else text[-1]['paras'][-1]
+            last_line, said = ls[-1], ' '.join(l['text'] for l in ls)
             # (some pages set their last line a few points short: then it must
-            # also end mid-sentence)
+            # also end mid-sentence, or inside an open parenthesis)
             text[-1]['open'] = last_line['x1'] >= R - 1.0 or last_line['text'].endswith('-') or (
-                last_line['x1'] >= R - 6 and not re.search(r'[.!?:;]\W*$', last_line['text']))
+                last_line['x1'] >= R - 6 and (not re.search(r'[.!?:;]\W*$', last_line['text'])
+                                              or said.count('(') > said.count(')')))
 
     stack = []   # nesting of list items, from the marker positions
     for b in blocks:
@@ -1623,8 +1640,10 @@ def chapter_html(ch, images):
             parts.append(f'<h2 id="{hid}"{cls}>{to_html(b["tok"])}</h2>')
         elif t == 'li':
             paras = [f'<p class="first"><span class="mk">{esc(b["marker"])} </span>{to_html(b["paras"][0])}</p>']
-            paras += [f'<p class="quote">{to_html(p)}</p>' if i in b.get('quotes', ()) else f'<p>{to_html(p)}</p>'
-                      for i, p in enumerate(b['paras'][1:], 1)]
+            for i, p in enumerate(b['paras'][1:], 1):   # a quotation, a centred line or '* * *' inside the item
+                cls = next((c for c in ('quote', 'center', 'sep') if i in b.get(c + 's', ())), '')
+                paras.append('<p class="sep">*\u2003*\u2003*</p>' if cls == 'sep' else
+                             f'<p class="{cls}">{to_html(p)}</p>' if cls else f'<p>{to_html(p)}</p>')
             parts.append(f'<div class="li lv{min(b.get("level", 0), 1)}">' + ''.join(paras) + '</div>')
         elif t == 'sep':
             parts.append('<p class="sep">*\u2003*\u2003*</p>')
