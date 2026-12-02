@@ -1802,7 +1802,9 @@ def parse_pdf(path):
                 abs(l['x0'] - prev['words'][1]['x0']) < 3   # "Broker: Yes, ..." and a line under "Yes"
             if starts_item(chunk, k, R) or (l['x0'] > prev['x0'] + 12 and prev['x1'] < R - 25
                                          and not starts_item(chunk, k - 1, R) and not hangs) or (
-                    l['text'].startswith('—') and prev['x1'] < R - 25):   # a quotation's attribution
+                    l['text'].startswith('—') and prev['x1'] < R - 25) or (   # a quotation's attribution
+                    k >= 2 and l['x0'] > L + 8 and abs(l['x0'] - prev['x0']) < 2 and abs(chunk[k - 2]['x0'] - prev['x0']) < 2
+                    and prev['x1'] < R - 25 and chunk[k - 2]['x1'] >= R - 3):   # block-indented paragraphs
                 paras.append([k])
             else:
                 paras[-1].append(k)
@@ -1870,7 +1872,7 @@ def parse_pdf(path):
                 for b in new:
                     # a paragraph cut by the page break continues on this page
                     if (n == 0 and b is new[0] and b['t'] == 'p' and last and last['t'] in ('p', 'li')
-                            and last.get('open') and ('noindent' in b['cls'] or b['cls'] == last.get('cls') == 'quote')):
+                            and last.get('open') and ('noindent' in b['cls'] or b['cls'] == 'quote')):
                         target = last['lines'] if last['t'] == 'p' else last['paras'][-1]
                         target += b['lines']
                         last['pages'].add(pno)
