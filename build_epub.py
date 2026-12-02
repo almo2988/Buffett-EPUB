@@ -837,7 +837,7 @@ MARKER_RE = re.compile(r'^(\*{1,3}|†|‡)')
 SEP_RE = re.compile(r'^(\*\s*){3,}$')
 LISTMARK_RE = re.compile(r'^\(?(\d{1,2}|[ivx]{1,5})[.)]$|^\([a-h]\)$')
 DATE_RE = re.compile(r'^(January|February|March|April|May|June|July|August|September|October|'
-                     r'November|December) \d{1,2}, \d{4}$')
+                     r'November|December) (\d{1,2}, )?\d{4}$')
 LETTERHEAD_RE = re.compile(r'^BERKSHIRE HATHAWAY INC\.?$')
 FRACTIONS = {'1/2': '½', '1/4': '¼', '3/4': '¾', '1/3': '⅓', '2/3': '⅔', '1/8': '⅛'}
 ABBREV_RE = re.compile(r'\b(Inc|Co|Corp|Cos|Ltd|Bros|Mfg|Jr|Sr)$')
@@ -850,6 +850,7 @@ ABBREV_RE = re.compile(r'\b(Inc|Co|Corp|Cos|Ltd|Bros|Mfg|Jr|Sr)$')
 GLYPHS = {'Symbol': {'¾': '—', '\uf8e7': '—', '⎯': '—', '·': BULLET, 'â': '®', 'ã': '©', 'ä': '™'},
           'IIISpecialChar': {'‹': BULLET, 'Š': BULLET},
           'TimesNewRoman': {'\ue83a': '–', '―': '—'}}
+HEAVY_FONTS = ('FranklinGothic-Roman',)   # the 2023 tribute's emphasis, in a text of FranklinGotMdITC
 WORD_GAP = 0.08   # a gap wider than this, in ems, separates two words
 
 
@@ -869,7 +870,7 @@ def pdf_glyphs(page):
 def pdf_word(w):
     font = font_name(w['fontname'])
     text = w['text'].replace('\u00a0', ' ')
-    st = ('b' if 'Bold' in font else '') + ('i' if re.search(r'Italic|Oblique|BoldIt', font) else '')
+    st = ('b' if 'Bold' in font or font in HEAVY_FONTS else '') + ('i' if re.search(r'Italic|Oblique|BoldIt', font) else '')
     return dict(text=text, x0=w['x0'], x1=w['x1'], top=w['top'], bottom=w['bottom'], size=w['size'], st=st)
 
 
@@ -907,6 +908,7 @@ def page_lines(page, body):
     for L in lines:
         L['words'].sort(key=lambda w: w['x0'])
         main = [w for w in L['words'] if not set('Ss') & set(w['st'])] or L['words']
+        main = [w for w in main if w['size'] >= 0.8 * body] or main   # (tiny print runs inline)
         L['x0'], L['x1'] = L['words'][0]['x0'], L['words'][-1]['x1']
         L['top'] = min(w['top'] for w in main)
         L['size'] = Counter(round(w['size'], 1) for w in main for _ in w['text']).most_common(1)[0][0]
@@ -930,7 +932,10 @@ def words_tokens(words):
         ws.append(w)
         k += 1
     toks, prev = [], None
-    for w in ws:
+    ref = max(w['size'] for w in ws) if ws else 0
+    for w in ws:   # words of tiny print among normal ones are small
+        if w['size'] < 0.8 * ref and not set('Ss') & set(w['st']) and re.search(r'[A-Za-z]{2}', w['text']):
+            w = dict(w, st=w['st'] + 'm')
         if prev is not None and w['x0'] - prev['x1'] > WORD_GAP * max(w['size'], prev['size']) and not w.get('glue'):
             toks.append((' ', space_style(prev['st'], w['st'])))
         toks.append((w['text'], w['st']))
@@ -1220,7 +1225,12 @@ def parse_pdf(path):
         small = 'small' if chunk[0]['size'] < body - 0.4 else ''
         if one and LETTERHEAD_RE.match(t):
             return [{'t': 'p', 'cls': 'center', 'lines': chunk, 'pages': {pno}}]
-        if one and (bold or caps) and len(t) <= 80 and not t.endswith(':') and not t.endswith('.'):
+        italic = all('i' in w['st'] or not re.search(r'\w', w['text']) for l in chunk for w in l['words'])
+        heading = one and len(t) <= 80 and not t.endswith(':') and not t.endswith('.')
+        # italic (or bold italic) at the margin: a sub-heading under a bold one
+        if heading and italic and x0 < L + 5 and not small:
+            return [{'t': 'h2', 'level': 3, 'cls': '', 'lines': chunk, 'pages': {pno}}]
+        if heading and (bold or caps or chunk[0]['size'] >= 1.4 * body):   # (or set in display type)
             return [{'t': 'h2', 'cls': 'center' if centered and x0 > L + 20 else '', 'lines': chunk, 'pages': {pno}}]
         right = L + 0.4 * (R - L)
 
@@ -1238,14 +1248,28 @@ def parse_pdf(path):
                     segs = segs[1:]
                 names += [plain(s[2]) for s in segs]
             return [{'t': 'sig', 'date': ' '.join(date), 'lines': names}]
-        if centered and len(chunk) <= 3 and x0 > L + 20:
+        # the date at the left, the name further right and the title under the name
+        segs = pdf_segments(chunk[0], 30)
+        if (len(chunk) <= 4 and len(segs) == 2 and DATE_RE.match(plain(segs[0][2]).strip())
+                and segs[1][0] > L + 0.3 * (R - L) and all(abs(l['x0'] - segs[1][0]) < 3 for l in chunk[1:])):
+            return [{'t': 'sig', 'date': plain(segs[0][2]), 'lines': [plain(segs[1][2])] + [l['text'] for l in chunk[1:]]}]
+        # or name, title and date in short lines at the left margin
+        if 2 <= len(chunk) <= 4 and DATE_RE.match(chunk[-1]['text']) and \
+                all(l['x1'] - l['x0'] < 0.4 * (R - L) and l['text'][:1].isupper() for l in chunk):
+            return [{'t': 'sig', 'date': '', 'lines': [l['text'] for l in chunk]}]
+        # (a short line that starts at the paragraph indent is a paragraph, even if
+        # it happens to end where a centred line would)
+        if centered and len(chunk) <= 3 and x0 > L + 50:
             return [{'t': 'p', 'cls': 'center', 'lines': chunk, 'pages': {pno}, 'br': True}]
         out = []
         paras = [[0]]
         for k in range(1, len(chunk)):
             prev, l = chunk[k - 1], chunk[k]
+            hangs = len(prev['words']) > 1 and prev['words'][0]['text'].endswith(':') and \
+                abs(l['x0'] - prev['words'][1]['x0']) < 3   # "Broker: Yes, ..." and a line under "Yes"
             if starts_item(chunk, k, R) or (l['x0'] > prev['x0'] + 12 and prev['x1'] < R - 25
-                                         and not starts_item(chunk, k - 1, R)):
+                                         and not starts_item(chunk, k - 1, R) and not hangs) or (
+                    l['text'].startswith('—') and prev['x1'] < R - 25):   # a quotation's attribution
                 paras.append([k])
             else:
                 paras[-1].append(k)
@@ -1258,9 +1282,29 @@ def parse_pdf(path):
                 out.append({'t': 'li', 'marker': mark, 'paras': [ls], 'indent': ls[0]['x0'], 'pages': {pno},
                             'mx': first['x0'], 'R': R})
                 continue
-            indented = ls[0]['x0'] > (ls[1]['x0'] if len(ls) > 1 else L) + 8
+            lt = ls[0]['text'].strip()
+            if len(ls) == 1 and len(paras) > 1 and len(lt) <= 80 and not lt.endswith(('.', ':')) and \
+                    all('b' in w['st'] or not re.search(r'\w', w['text']) for w in ls[0]['words']):
+                mid = (ls[0]['x0'] + ls[0]['x1']) / 2   # a bold title under a bold note
+                out.append({'t': 'h2', 'cls': 'center' if abs(mid - center) < 20 and ls[0]['x0'] > L + 20 else '',
+                            'lines': ls, 'pages': {pno}})
+                continue
+            hanging = len(ls) > 1 and ls[0]['words'][0]['text'].endswith(':') and ls[1]['x0'] > ls[0]['x0'] + 12
+            indented = ls[0]['x0'] > (ls[1]['x0'] if len(ls) > 1 and not hanging else L) + 8
             out.append({'t': 'p', 'cls': ' '.join(c for c in ('' if indented else 'noindent', small) if c),
                         'lines': ls, 'pages': {pno}, 'x0': min(l['x0'] for l in ls[1:] or ls)})
+            # A quotation is set off by indenting every line, or is followed by
+            # an attribution ("— 1967 Annual Report"). Verse keeps its lines.
+            xs = [l['x0'] for l in ls]
+            if not small and (len(ls) >= 2 and min(xs) >= L + 20 and max(xs) - min(xs) < 3 or
+                              ls[0]['text'].startswith('—') and len(out) > 1 and 'quote' in out[-2]['cls']):
+                out[-1]['cls'] = 'quote'
+            elif not small and len(paras) > 1 and idx is not paras[-1] and \
+                    chunk[paras[paras.index(idx) + 1][0]]['text'].startswith('—') and min(xs) >= L + 20:
+                out[-1]['cls'] = 'quote'
+            ends = [l['x1'] for l in ls[:-1]]
+            if out[-1]['cls'] == 'quote' and len(ls) >= 3 and sum(x > max(ends) - 3 for x in ends) <= 1:
+                out[-1]['br'] = True
         return out
 
     for pno, lines in enumerate(pages):
@@ -1292,7 +1336,7 @@ def parse_pdf(path):
                 for b in new:
                     # a paragraph cut by the page break continues on this page
                     if (n == 0 and b is new[0] and b['t'] == 'p' and last and last['t'] in ('p', 'li')
-                            and last.get('open') and 'noindent' in b['cls']):
+                            and last.get('open') and ('noindent' in b['cls'] or b['cls'] == last.get('cls') == 'quote')):
                         target = last['lines'] if last['t'] == 'p' else last['paras'][-1]
                         target += b['lines']
                         last['pages'].add(pno)
@@ -1314,12 +1358,24 @@ def parse_pdf(path):
                             kind = 'seps' if m['t'] == 'sep' else 'centers'
                             blocks[k - 1].setdefault(kind, set()).add(len(blocks[k - 1]['paras']) - 1)
                         del blocks[k:]
-                    if b['t'] == 'p' and blocks and blocks[-1]['t'] == 'li' and x0 >= blocks[-1]['indent'] - 4:
+                    # (not a one-line paragraph that introduces what follows: "Now to some good news:")
+                    intro = b['t'] == 'p' and len(b['lines']) == 1 and b['lines'][0]['text'].rstrip().endswith(':')
+                    if b['t'] == 'p' and blocks and blocks[-1]['t'] == 'li' and x0 >= blocks[-1]['indent'] - 4 \
+                            and not intro:
                         blocks[-1]['paras'].append(b['lines'])
                         if x0 >= blocks[-1]['indent'] + 20:
                             blocks[-1].setdefault('quotes', set()).add(len(blocks[-1]['paras']) - 1)
                         blocks[-1]['pages'].add(pno)
                         continue
+                    # a one-line paragraph set like the quotation above it, or its
+                    # attribution, continues it
+                    if (b['t'] == 'p' and len(b['lines']) == 1 and blocks and blocks[-1]['t'] == 'p'
+                            and blocks[-1]['cls'] == 'quote' and (abs(x0 - blocks[-1]['x0']) < 2 or
+                                                                  b['lines'][0]['text'].startswith('—'))):
+                        b['cls'] = 'quote'
+                    if b['t'] == 'p' and b['cls'] == 'quote' and blocks and blocks[-1]['t'] == 'table':
+                        b['cls'] = 'noindent'   # an indented note under a table is no quotation
+                        b.pop('br', None)
                     if b['t'] == 'sig' and blocks and blocks[-1]['t'] == 'p' and not b['date'] and \
                             len(blocks[-1]['lines']) == 1 and DATE_RE.match(blocks[-1]['lines'][0]['text']):
                         b['date'] = blocks.pop()['lines'][0]['text']
@@ -1532,6 +1588,7 @@ body { margin: 0; padding: 0; }
 h1 { font-size: 1.5em; text-align: center; margin: 1.5em 0 1.2em 0; page-break-before: always; }
 h2 { font-size: 1.12em; margin: 1.4em 0 0.6em 0; page-break-after: avoid; }
 h2.center, h2.essay { text-align: center; }
+h3 { font-size: 1em; margin: 1.2em 0 0.5em 0; page-break-after: avoid; }
 h2.essay { font-size: 1.3em; margin-top: 2.5em; page-break-before: always; }
 p { margin: 0 0 0.5em 0; text-indent: 1.3em; }
 p.noindent, p.center, p.tsrc, p.tnotes, p.sep, .sig p, .li p, .notes p, nav p { text-indent: 0; }
@@ -1544,6 +1601,8 @@ p.ednote { text-indent: 0; font-style: italic; font-size: 0.88em; margin: 0 1.5e
 .li p.first { text-indent: -2em; }
 .li p.first span.mk { display: inline-block; width: 2em; text-indent: 0; }
 .li p.quote { margin-left: 2em; }
+blockquote { margin: 0.8em 1.5em; }
+blockquote p { text-indent: 0; }
 .sig { margin: 1.5em 0 1em 0; }
 .sig p.name { text-align: right; margin: 0; }
 table.data { border-collapse: collapse; margin: 0.8em auto 1em auto; font-size: 0.85em; }
@@ -1624,7 +1683,11 @@ def chapter_html(ch, images):
         parts.append(f'<p class="ednote">{esc(EDNOTES[slug])}</p>')
     for k, b in enumerate(ch['blocks']):
         t = b['t']
-        if t == 'p':
+        if t == 'p' and b.get('cls') == 'quote':   # consecutive ones make one quotation
+            quote = [x.get('cls') == 'quote' for x in ch['blocks'][max(k - 1, 0):k + 2]]
+            parts.append(('<blockquote>' if k == 0 or not quote[0] else '') + f'<p>{to_html(b["tok"])}</p>' +
+                         ('</blockquote>' if not quote[-1] or k + 1 == len(ch['blocks']) else ''))
+        elif t == 'p':
             cls = f' class="{b["cls"]}"' if b.get('cls') else ''
             parts.append(f'<p{cls}>{to_html(b["tok"])}</p>')
         elif t == 'h2':
@@ -1632,12 +1695,13 @@ def chapter_html(ch, images):
             text = plain(b['tok'])
             cls = b.get('cls', '')
             listed = any(re.search(p, text) for p in SUBTOC.get(slug, []))
-            if listed or TOC_SECTIONS:
+            h = f'h{b.get("level", 2)}'   # h3: a sub-heading, not in the contents
+            if listed or TOC_SECTIONS and h == 'h2':
                 sub.append((hid, text.title() if text.isupper() else text))
             if listed and slug in ESSAYS:
                 cls = 'essay'
             cls = f' class="{cls}"' if cls else ''
-            parts.append(f'<h2 id="{hid}"{cls}>{to_html(b["tok"])}</h2>')
+            parts.append(f'<{h} id="{hid}"{cls}>{to_html(b["tok"])}</{h}>')
         elif t == 'li':
             paras = [f'<p class="first"><span class="mk">{esc(b["marker"])} </span>{to_html(b["paras"][0])}</p>']
             for i, p in enumerate(b['paras'][1:], 1):   # a quotation, a centred line or '* * *' inside the item
