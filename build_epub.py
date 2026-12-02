@@ -21,7 +21,9 @@ its source and anything missing is reported.
 import argparse
 import difflib
 import functools
+import hashlib
 import html
+import inspect
 import io
 import os
 import re
@@ -1569,7 +1571,7 @@ def chapter_html(ch, images):
         elif t == 'table':
             tb = b['table']
             if tb.wide:
-                name = f'{slug}-table{sum("-table" in n for n in images) + 1}.png'
+                name = f'{slug}-table{sum(n.startswith(slug + "-table") for n in images) + 1}.png'
                 images[name] = png_bytes(table_image(tb))
                 parts.append(f'<div class="tableimg"><img src="../images/{name}" alt="{esc("Table: " + tb.plain_text())}"/></div>')
                 if tb.notes:   # the image cannot link its asterisks, so link them here
@@ -1694,6 +1696,21 @@ def source_text(path):
     return '\n'.join(pages)
 
 
+def cached_source_text(path):
+    """source_text(path), kept next to the download: reading fifty sources takes
+    a minute. The file name carries a fingerprint of source_text itself, so a
+    change to that function is not masked by an old result."""
+    stamp = hashlib.sha1(inspect.getsource(source_text).encode()).hexdigest()[:10]
+    txt = f'{path}.{stamp}.txt'
+    if os.path.exists(txt) and os.path.getmtime(txt) >= os.path.getmtime(path):
+        with open(txt, encoding='utf-8') as f:
+            return f.read()
+    text = source_text(path)
+    with open(txt, 'w', encoding='utf-8') as f:
+        f.write(text)
+    return text
+
+
 def tokens_of(text):
     for frac, ch in FRACTIONS.items():
         text = text.replace(ch, ' ' + frac + ' ')
@@ -1776,7 +1793,7 @@ def main():
     paths, sources = {}, {}
     for slug, title, url in CHAPTERS:   # all of them, even with --only: the hyphenation
         paths[slug] = download(url, os.path.join(args.cache, slug + os.path.splitext(url)[1]))
-        sources[slug] = source_text(paths[slug])   # vocabulary comes from the whole edition
+        sources[slug] = cached_source_text(paths[slug])   # vocabulary comes from the whole edition
     build_vocab(sources.values())
 
     chapters = []
