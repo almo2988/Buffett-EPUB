@@ -534,14 +534,21 @@ def pre_tabular(line):
 
 
 def parse_pre(raw):
+    """A page whose text is typed into <PRE>: the letterhead, then the typed text."""
     page = decode(raw)
     pre = re.search(r'<PRE>(.*)</PRE>', page, re.S | re.I).group(1)
-    blocks, notes = [], []
+    blocks = []
     head = re.search(r'<P ALIGN=CENTER>(.*?)</P>', page, re.S | re.I)
     if head:
         hl = [c for ln in pre_styled_lines(head.group(1)) for c in ln + [(' ', '')]]
         blocks.append({'t': 'p', 'cls': 'center', 'tok': strip_tokens(chars_tokens(hl))})
+    typed, notes = pre_blocks(pre)
+    return blocks + typed, notes
 
+
+def pre_blocks(pre):
+    """Typewriter-style text (the inside of a <PRE>) -> blocks and footnotes."""
+    blocks, notes = [], []
     chunks, cur = [], []
     for ln in pre_styled_lines(pre):
         if ltext(ln).strip():
