@@ -74,12 +74,16 @@ def letter_chapter(year):
 
 
 EDITIONS = {
-    'essentials': {'title': TITLE, 'chapters': CHAPTERS, 'cover': COVER, 'out': OUT_NAME},
+    'essentials': {'title': TITLE, 'chapters': CHAPTERS, 'cover': COVER, 'out': OUT_NAME, 'sections': False},
     'complete': {'title': f'Buffett Complete: Shareholder Letters {FIRST_LETTER}\u2013{LAST_LETTER}',
                  'chapters': [letter_chapter(y) for y in range(FIRST_LETTER, LAST_LETTER + 1)] + CHAPTERS[:3],
                  'cover': ('BUFFETT', 'COMPLETE', 'Shareholder Letters', f'{FIRST_LETTER} \u2013 {LAST_LETTER}'),
-                 'out': 'Buffett_Complete.epub'},
+                 'out': 'Buffett_Complete.epub', 'sections': True},
 }
+# With some fifty chapters, the reader's table of contents lists every section
+# heading under its letter, and the book opens with a one-page list of the
+# letters by decade instead of that long table.
+TOC_SECTIONS = False
 # A short editor's note at the top of a chapter, set apart from the source text.
 EDNOTES = {'owners1999': 'This January 1999 edition of the Owner\u2019s Manual is reproduced from '
                          'berkshirehathaway.com/owners.html. It includes the Introduction and the section '
@@ -90,6 +94,8 @@ EDNOTES = {'owners1999': 'This January 1999 edition of the Owner\u2019s Manual i
                          'its passages appear in neither later edition, among them the opening paragraph of '
                          '\u201cOwner-Related Business Principles\u201d and a paragraph on look-through earnings '
                          'in \u201cPurchase-Accounting Adjustments.\u201d'}
+EDNOTES['2025'] = ('The 2025 letter is the first written by Gregory E. Abel, who succeeded Warren E. Buffett as '
+                   'Chief Executive Officer of Berkshire Hathaway.')
 # Headings that also get their own (nested) entry in the table of contents;
 # in ESSAYS they open an essay, which starts on a new page.
 SUBTOC = {'owners1999': [r'^PURCHASE-ACCOUNTING ADJUSTMENTS$'],
@@ -129,6 +135,20 @@ def download(url, dest):
         f.write(data)
     time.sleep(0.5)   # the complete edition fetches some fifty files; do not hammer the site
     return dest
+
+
+# The pages are Windows-1252: curly quotes, dashes and ellipses are the bytes
+# 0x80-0x9f, which Latin-1 would turn into invisible control characters. Two
+# characters were typed in code page 437 instead: 0x9b, a cent sign ("assets
+# for 80\u00a2"), and 0xab after a digit, a half ("7%-8\u00bd%").
+C1 = {c: bytes([c]).decode('cp1252') for c in range(0x80, 0xa0) if c not in (0x81, 0x8d, 0x8f, 0x90, 0x9d)}
+C1[0x9b] = '\u00a2'
+
+
+def decode(raw):
+    """The text of an HTML page, one character per byte (the typewriter-style
+    pages depend on column positions)."""
+    return re.sub(r'(?<=\d)\u00ab', '\u00bd', raw.decode('latin-1').translate(C1))
 
 
 # --------------------------------------------------------------------------
@@ -508,7 +528,7 @@ def pre_tabular(line):
 
 
 def parse_pre(raw):
-    page = raw.decode('latin-1')
+    page = decode(raw)
     pre = re.search(r'<PRE>(.*)</PRE>', page, re.S | re.I).group(1)
     blocks, notes = [], []
     head = re.search(r'<P ALIGN=CENTER>(.*?)</P>', page, re.S | re.I)
@@ -612,7 +632,7 @@ def pre_paragraphs(chunk):
 
 def is_pre_letter(raw):
     """1987/1989: the whole letter is typed into one <PRE> block."""
-    page = raw.decode('latin-1')
+    page = decode(raw)
     m = re.search(r'<PRE>(.*)</PRE>', page, re.S | re.I)
     return bool(m) and len(m.group(1)) > len(page) / 2
 
@@ -681,9 +701,7 @@ def unit_tokens(lines):
 
 
 def parse_html(raw):
-    # \x9b is a cent sign typed in code page 437 ("assets for 80¢");
-    # \x92 a Windows apostrophe
-    page = raw.decode('latin-1').replace('\x9b', '¢').replace('\x92', '’')
+    page = decode(raw)
     blocks, notes = [], []
     for u in html_units(page):
         if u['kind'] == 'pre':
@@ -1490,6 +1508,9 @@ div.cover img { height: 97%; max-width: 100%; }
 nav ol { list-style-type: none; margin-left: 0; padding-left: 0; }
 nav ol ol { margin-left: 1.5em; }
 nav li { margin: 0.4em 0; }
+.contents h2 { text-align: center; margin-top: 1.6em; }
+.contents p { text-indent: 0; margin: 0.6em 0; }
+.contents p.decade { line-height: 2.1; word-spacing: 0.7em; margin: 0.3em 0; }
 """
 
 
@@ -1546,10 +1567,11 @@ def chapter_html(ch, images):
             hid = f'h-{slug}-{k}'
             text = plain(b['tok'])
             cls = b.get('cls', '')
-            if any(re.search(p, text) for p in SUBTOC.get(slug, [])):
+            listed = any(re.search(p, text) for p in SUBTOC.get(slug, []))
+            if listed or TOC_SECTIONS:
                 sub.append((hid, text.title() if text.isupper() else text))
-                if slug in ESSAYS:
-                    cls = 'essay'
+            if listed and slug in ESSAYS:
+                cls = 'essay'
             cls = f' class="{cls}"' if cls else ''
             parts.append(f'<h2 id="{hid}"{cls}>{to_html(b["tok"])}</h2>')
         elif t == 'li':
@@ -1615,6 +1637,19 @@ def write_epub(chapters, out_path):
                 '<li><a epub:type="cover" href="cover.xhtml">Cover</a></li>\n'
                 '<li><a epub:type="toc" href="nav.xhtml#toc">Contents</a></li>\n'
                 f'<li><a epub:type="bodymatter" href="{docs[0][0]}">Start</a></li>\n</ol>\n</nav>')
+    contents = None
+    if TOC_SECTIONS:   # the page the reader sees: letters by decade, then the rest
+        decades, rest = {}, []
+        for ch, (href, title, _) in zip(chapters, toc):
+            if re.fullmatch(r'(19|20)\d\d', ch['slug']):
+                decades.setdefault(ch['slug'][:3] + '0s', []).append(f'<a href="{href}">{ch["slug"]}</a>')
+            else:
+                rest.append(f'<p><a href="{href}">{esc(title)}</a></p>')
+        rows = ''.join(f'<p class="decade">{" ".join(links)}</p>\n' for links in decades.values())
+        contents = xhtml('Contents', '<section class="contents" epub:type="toc">\n<h1>Contents</h1>\n'
+                         '<h2>Shareholder Letters</h2>\n' + rows +
+                         ('<h2>Appendix</h2>\n' + '\n'.join(rest) + '\n' if rest else '') + '</section>')
+        nav = nav.replace('<a epub:type="toc" href="nav.xhtml#toc">', '<a epub:type="toc" href="contents.xhtml">')
     points, order = [], 0
     for href, title, sub in toc:
         order += 1
@@ -1641,6 +1676,9 @@ def write_epub(chapters, out_path):
     manifest += [f'<item id="img{i}" href="images/{name}" media-type="image/'
                  f'{"jpeg" if name.endswith(".jpg") else "png"}"/>' for i, name in enumerate(images, 1)]
     spine = ['<itemref idref="cover" linear="yes"/>', '<itemref idref="nav"/>']
+    if contents:
+        manifest.append('<item id="contents" href="contents.xhtml" media-type="application/xhtml+xml"/>')
+        spine[1] = '<itemref idref="contents"/>'
     spine += [f'<itemref idref="ch{i}"/>' for i in range(1, len(docs) + 1)]
     opf = ('<?xml version="1.0" encoding="utf-8"?>\n'
            '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid" xml:lang="en">\n'
@@ -1657,7 +1695,7 @@ def write_epub(chapters, out_path):
            '</metadata>\n<manifest>\n' + '\n'.join(manifest) + '\n</manifest>\n'
            '<spine toc="ncx">\n' + '\n'.join(spine) + '\n</spine>\n'
            '<guide>\n<reference type="cover" title="Cover" href="cover.xhtml"/>\n'
-           '<reference type="toc" title="Contents" href="nav.xhtml"/>\n'
+           f'<reference type="toc" title="Contents" href="{"contents" if contents else "nav"}.xhtml"/>\n'
            f'<reference type="text" title="Start" href="{docs[0][0]}"/>\n</guide>\n</package>\n')
     container = ('<?xml version="1.0" encoding="utf-8"?>\n'
                  '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">\n'
@@ -1670,6 +1708,8 @@ def write_epub(chapters, out_path):
         files = [('META-INF/container.xml', container), ('OEBPS/content.opf', opf), ('OEBPS/toc.ncx', ncx),
                  ('OEBPS/nav.xhtml', nav), ('OEBPS/style.css', CSS.lstrip()), ('OEBPS/cover.xhtml', cover),
                  ('OEBPS/images/cover.png', png_bytes(cover_image()))]
+        if contents:
+            files.append(('OEBPS/contents.xhtml', contents))
         files += [('OEBPS/' + href, body) for href, body in docs]
         files += [('OEBPS/images/' + name, data) for name, data in images.items()]
         for name, data in files:
@@ -1683,7 +1723,7 @@ def write_epub(chapters, out_path):
 
 def source_text(path):
     if path.endswith('.html'):
-        page = open(path, 'rb').read().decode('latin-1')
+        page = decode(open(path, 'rb').read())
         page = re.sub(r'(?is)<script.*?</script>|<!--.*?-->|<title>.*?</title>', ' ', page)
         return html.unescape(re.sub(r'<[^>]+>', ' ', page))
     pages = []
@@ -1699,8 +1739,8 @@ def source_text(path):
 def cached_source_text(path):
     """source_text(path), kept next to the download: reading fifty sources takes
     a minute. The file name carries a fingerprint of source_text itself, so a
-    change to that function is not masked by an old result."""
-    stamp = hashlib.sha1(inspect.getsource(source_text).encode()).hexdigest()[:10]
+    change to that function (or to decode) is not masked by an old result."""
+    stamp = hashlib.sha1((inspect.getsource(source_text) + inspect.getsource(decode)).encode()).hexdigest()[:10]
     txt = f'{path}.{stamp}.txt'
     if os.path.exists(txt) and os.path.getmtime(txt) >= os.path.getmtime(path):
         with open(txt, encoding='utf-8') as f:
@@ -1780,9 +1820,9 @@ def main():
     ap.add_argument('--dump', metavar='DIR', help='also write each chapter as DIR/<slug>.xhtml, '
                     'to compare the converter\u2019s output before and after a change')
     args = ap.parse_args()
-    global TITLE, CHAPTERS, COVER
+    global TITLE, CHAPTERS, COVER, TOC_SECTIONS
     edition = EDITIONS[args.edition]
-    TITLE, CHAPTERS, COVER = edition['title'], edition['chapters'], edition['cover']
+    TITLE, CHAPTERS, COVER, TOC_SECTIONS = edition['title'], edition['chapters'], edition['cover'], edition['sections']
     only = set(args.only.split(',')) if args.only else None
     if only and only - {c[0] for c in CHAPTERS}:
         sys.exit(f'ERROR: --only: no such chapter(s) in this edition: {", ".join(sorted(only - {c[0] for c in CHAPTERS}))}')
