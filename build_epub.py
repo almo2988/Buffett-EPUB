@@ -110,8 +110,9 @@ PHOTOS = {('2010', 1): 'Facsimile of a typewritten letter from Ernest Buffett to
           ('2015', 1): 'Photograph: Warren Buffett, in a red jacket, with the 25 members of Berkshire\u2019s home-office '
                        'staff at last year\u2019s Christmas lunch',
           ('2015', 2): 'Photograph: this year\u2019s Christmas lunch, with the same 25 people in the same positions'}
-MAX_TABLE_CHARS = 50   # wider tables (in characters), or 5+ columns, become images
+MAX_TABLE_CHARS = 50   # wider tables (in characters) become images
 MAX_IMAGE_ROWS = 25    # ...unless they are this tall; then an image would be unreadable
+CONDENSE = 0.85        # table images are narrowed to this share of their width (larger type on screen)
 
 FONT_DIRS = ['/usr/share/fonts', '/usr/local/share/fonts', '/Library/Fonts',
              '/System/Library/Fonts', 'C:/Windows/Fonts', os.path.expanduser('~/.fonts')]
@@ -351,7 +352,7 @@ class Table:
 
     @property
     def wide(self):
-        too_wide = self.text_width() > MAX_TABLE_CHARS or self.ncols >= 5
+        too_wide = self.text_width() > MAX_TABLE_CHARS
         return too_wide and len(self.rows) <= MAX_IMAGE_ROWS
 
     def plain_text(self):
@@ -427,6 +428,8 @@ def header_rows(fragments, colspans):
     # fragments per line, not counting the stub (first) column
     per_line = Counter(f[2] for f in fragments if hits(f[0], f[1]) != [0])
     top_line = min((f[2] for f in fragments), default=None)
+    tops = sorted(set(f[2] for f in fragments))   # a top line set apart by extra space
+    apart = len(tops) >= 3 and tops[1] - tops[0] > 1.2 * (tops[2] - tops[1])
     groups = {}
     for x0, x1, top, toks in sorted(fragments, key=lambda f: (f[2], f[0])):
         hit = hits(x0, x1)
@@ -434,8 +437,10 @@ def header_rows(fragments, colspans):
         if lone and top == top_line and hit == [0] and len(set(f[2] for f in fragments)) > 1:
             hit = list(range(n))   # a caption above the column headings
         elif per_line[top] == 1 and hit != [0] and (len(hit) > 1 or x0 < bounds[hit[0]][0] or x1 > bounds[hit[0]][1]
-                                                     or UNIT_RE.fullmatch(plain(toks).strip())):
-            # a heading alone over the figures that does not fit one column spans
+                                                     or UNIT_RE.fullmatch(plain(toks).strip())
+                                                     or (apart and top == top_line)):
+            # a heading alone over the figures that does not fit one column (or is
+            # set apart above the other headings) spans
             # the widest group of columns it is centred over; so does a unit
             # caption like "(in millions)", even when it fits under one heading
             mid = (x0 + x1) / 2
@@ -1404,7 +1409,8 @@ def assemble_table(seg_rows, header_frags, gap, indent_unit, pos=None, rules=Non
 # --------------------------------------------------------------------------
 
 BULLET = '•'
-MARKER_RE = re.compile(r'^(\*{1,3}|†|‡)')
+MARKER_RE = re.compile(r'^(\*{1,3}|∗|†|‡)')   # ∗: the asterisk operator of the Symbol font
+NUMNOTE_RE = re.compile(r'^\(\d\)')            # numbered notes, under tables only
 SEP_RE = re.compile(r'^(\*\s*){3,}$')
 LISTMARK_RE = re.compile(r'^\(?(\d{1,2}|[ivx]{1,5})[.)]$')
 DATE_RE = re.compile(r'^(January|February|March|April|May|June|July|August|September|October|'
@@ -1498,21 +1504,23 @@ def has_leaders(line):
 def pdf_segments(line, gap=9.0):
     """Split a table line into cells at wide gaps and at dot leaders."""
     segs, cur = [], []
+    leaders = has_leaders(line)
 
     def flush():
         if cur:
             segs.append((cur[0]['x0'], cur[-1]['x1'], words_tokens(cur)))
             cur.clear()
     for w in line['words']:
-        if re.fullmatch(r'\.+', w['text']) and has_leaders(line):
+        if re.fullmatch(r'\.+', w['text']) and leaders:
             flush()
             continue
         m = re.match(r'(.*?[^.])\.{3,}$', w['text'])
         if m:   # "Primary......" -> "Primary", but keep the period of "Inc."
             text = m.group(1) + ('.' if ABBREV_RE.search(m.group(1)) else '')
             w = dict(w, text=text, x1=w['x0'] + (w['x1'] - w['x0']) * len(text) / len(w['text']))
-        if cur and w['x0'] - cur[-1]['x1'] > gap:
-            flush()
+        if cur and (w['x0'] - cur[-1]['x1'] > gap or leaders and w['x0'] - cur[-1]['x1'] > 5 and len(cur) == 1
+                    and is_num(cur[0]['text']) and not is_num(w['text'])):
+            flush()   # (a row of a leadered table can start with a figure: "25,533,082 AbbVie Inc.")
         cur.append(w)
         if m:
             flush()
@@ -1595,7 +1603,7 @@ def chunks_of(lines, thr):
     return chunks
 
 
-def page_items(chunks, L, R):
+def page_items(chunks, L, R, rules=()):
     """Classify a page's chunks and group table headings, rows and notes."""
     kinds = []
     for c in chunks:
@@ -1605,10 +1613,24 @@ def page_items(chunks, L, R):
         elif MARKER_RE.match(c[0]['text']):
             kinds.append('note')
         elif sum(rows) >= 2 and 2 * sum(rows) >= len(c) or \
-                sum(rows) >= 1 and all(r or headerish(l, L, R) for r, l in zip(rows, c)):
+                sum(rows) >= 1 and all(r or headerish(l, L, R) for r, l in zip(rows, c)) or text_grid(c):
             kinds.append('table')
         else:
             kinds.append('text')
+    if len(chunks) >= 2 and kinds[-1] == 'text' and any(
+            chunks[-2][-1]['base'] < t and b < chunks[-1][0]['top'] and b - t < 2
+            and 60 <= x1 - x0 < 0.5 * (R - L) and abs(x0 - L) < 15 for x0, t, x1, b in rules):
+        kinds[-1] = 'note'   # below the short rule that sets off footnotes, even without a marker
+    chunks = list(chunks)
+    for i in range(len(chunks) - 2, -1, -1):
+        # a sentence introducing a table ("...by decade:") can share its chunk
+        # with the table's column headings
+        c, k = chunks[i], len(chunks[i])
+        while k > 1 and headerish(c[k - 1], L, R) and not is_row(c[k - 1]):
+            k -= 1
+        if kinds[i] == 'text' and kinds[i + 1] == 'table' and k < len(c) and c[k - 1]['text'].rstrip().endswith(':'):
+            chunks[i:i + 1] = [c[:k], c[k:]]
+            kinds[i:i + 1] = ['text', 'text']
     for i in range(len(chunks) - 2, -1, -1):
         if (kinds[i] in ('text', 'table') and kinds[i + 1] in ('table', 'thead')
                 and all(headerish(l, L, R) and not (kinds[i] == 'table' and data_row(l)) for l in chunks[i])
@@ -1627,8 +1649,21 @@ def page_items(chunks, L, R):
         while i < len(chunks) and kinds[i] == 'table' and (not rows or chunks[i][0]['top'] - rows[-1]['base'] < 30):
             rows += chunks[i]
             i += 1
-        while i < len(chunks) and kinds[i] == 'note' and chunks[i][0]['top'] - (notes or rows or head)[-1]['base'] < 25:
+        if rows and i < len(chunks) and kinds[i] == 'text' and len(chunks[i]) == 1:
+            # a last row set off by space, with words after its figure ("22,762 (yearend)")
+            l, segs, last = chunks[i][0], pdf_segments(chunks[i][0]), pdf_segments(rows[-1])
+            if (l['top'] - rows[-1]['base'] < 30 and abs(l['x0'] - rows[-1]['x0']) < 3
+                    and len(segs) == len(last) >= 2 and is_num(plain(segs[0][2]))):
+                rows.append(l)
+                i += 1
+        while i < len(chunks) and kinds[i] == 'note' and chunks[i][0]['top'] - (notes or rows or head)[-1]['base'] < 30:
             notes += chunks[i]
+            i += 1
+        cited = ' '.join(l['text'] for l in head + rows)
+        while (i < len(chunks) and kinds[i] == 'text' and chunks[i][0]['top'] - (notes or rows or head)[-1]['base'] < 30
+               and NUMNOTE_RE.match(chunks[i][0]['text'])
+               and NUMNOTE_RE.match(chunks[i][0]['text']).group() in cited):
+            notes += chunks[i]   # numbered notes "(1) Includes ..." to marks in the table
             i += 1
         lines = head + rows
         intro = []   # a sentence introducing the table can share its chunk
@@ -1642,7 +1677,13 @@ def page_items(chunks, L, R):
         while lines and tail and not MARKER_RE.match(tail[0]['text']):
             tail.insert(0, lines.pop())   # a note's own continuation lines
         notes = tail + notes
-        if any(map(is_row, lines)):
+        while (notes and i < len(chunks) and kinds[i] == 'text' and chunks[i][0]['top'] - notes[-1]['base'] < 25
+               and all(abs(l['x0'] - notes[-1]['x0']) < 2 for l in chunks[i])
+               and not all('b' in w['st'] for w in chunks[i][0]['words'])
+               and re.search(r'[.!?][)”"]?$', chunks[i][-1]['text'].strip())):
+            notes += chunks[i]   # a note's further paragraph, its first line set as the note's are
+            i += 1
+        if any(map(is_row, lines)) or text_grid(rows):
             items.append(('table', lines, notes))
         elif lines:
             items.append(('text', lines))
@@ -1659,12 +1700,84 @@ def data_row(l):
                for t in (plain(s[2]).strip() for s in pdf_segments(l)))
 
 
+def text_grid(lines):
+    """Three or more lines split into the same columns of words, each column
+    aligned on one edge: a table without figures (companies and their CEOs)."""
+    segs = [pdf_segments(l) for l in lines]
+    if len(segs) < 3 or len(segs[0]) < 2 or any(len(s) != len(segs[0]) for s in segs):
+        return False
+    return all(min(max(s[j][e] for s in segs) - min(s[j][e] for s in segs) for e in (0, 1)) <= 6
+               for j in range(len(segs[0])))
+
+
 def pdf_table(lines, rules=()):
-    first = next((k for k, l in enumerate(lines) if data_row(l)), 0)
+    styled = lambda l: all('i' in w['st'] or 'b' in w['st'] for w in l['words'])
+    first = next((k for k, l in enumerate(lines) if data_row(l)), None)
+    if first is None:   # no figures: the heading is the italic or bold lines on top
+        first = next((k for k, l in enumerate(lines) if not styled(l)), 0)
     head, rows = lines[:first], lines[first:]
     frags = [(a, b, l['top'], toks) for l in head for a, b, toks in pdf_segments(l, gap=8)]
+    pos = [(l['top'], l['base']) for l in rows]
+    if not any(map(is_row, rows)) and text_grid(rows):
+        # columns of words: one cell per segment (build_columns places text by figures)
+        segs = [pdf_segments(l) for l in rows]
+        cols = [(min(s[j][0] for s in segs), max(s[j][1] for s in segs)) for j in range(len(segs[0]))]
+        t = Table(header_rows(frags, cols), [[s[2] for s in r] for r in segs], len(cols))
+        t.mark_layout(pos, cols, list(rules))
+        return t
     return assemble_table([pdf_segments(l) for l in rows], frags, gap=2, indent_unit=6,
-                          pos=[(l['top'], l['base']) for l in rows], rules=list(rules))
+                          pos=pos, rules=list(rules))
+
+
+def join_split_tables(blocks, notes):
+    """A table continued on the next page under its title and column headings
+    repeated (h2, table, [note], h2, table) becomes one table under one title."""
+    k = 0
+    while k < len(blocks):
+        b = blocks[k]
+        if b['t'] == 'h2' and k + 1 < len(blocks) and blocks[k + 1]['t'] == 'table':
+            t1 = blocks[k + 1]['table']
+            for j in range(k + 2, min(k + 5, len(blocks) - 1)):
+                h, nb = blocks[j], blocks[j + 1]
+                if h['t'] == 'h2' and nb['t'] == 'table':
+                    t2 = nb['table']
+                    if (plain(h['tok']) == plain(b['tok']) and t2.ncols == t1.ncols
+                            and [[plain(c[0]) for c in r] for r in t2.header] == [[plain(c[0]) for c in r] for r in t1.header]
+                            and not t1.wide and not t2.wide):
+                        off = len(t1.rows)
+                        t1.rules.update({r + off: v for r, v in t2.rules.items()})
+                        t1.gaps |= {r + off for r in t2.gaps}
+                        t1.rows += t2.rows
+                        t1.indents += t2.indents
+                        blocks[k + 1]['pages'] |= nb['pages']
+                        # the repeated title and headings, for the completeness check
+                        blocks[k + 1]['dropped'] = blocks[k + 1].get('dropped', '') + ' ' + plain(h['tok']) + \
+                            ' ' + ' '.join(plain(c[0]) for r in t2.header for c in r)
+                        for n in notes:
+                            if n['scope'] is nb:
+                                n['scope'] = blocks[k + 1]
+                        del blocks[j:j + 2]   # a note between the two parts now follows the table
+                    break
+                if h['t'] != 'p':
+                    break
+        k += 1
+    return blocks
+
+
+def table_ink(tlines, rules):
+    """The x extents of a table's words, without dot leaders, and of its
+    vertical rules: what an image of it may not lose."""
+    ink = []
+    for l in tlines:
+        for w in l['words']:
+            m = re.match(r'(.*?[^.])\.{3,}$', w['text'])
+            if m:
+                ink.append((w['x0'], w['x0'] + (w['x1'] - w['x0']) * len(m.group(1)) / len(w['text'])))
+            elif not re.fullmatch(r'\.+', w['text']) or not has_leaders(l):
+                ink.append((w['x0'], w['x1']))
+    top, bot = min(l['top'] for l in tlines), max(l['base'] for l in tlines)
+    ink += [(x0, x1) for x0, t, x1, b in rules if x1 - x0 < 2.5 and b > top and t < bot]
+    return ink
 
 
 def crop_box(tlines, page, rules, height):
@@ -1683,16 +1796,27 @@ def crop_box(tlines, page, rules, height):
 
 
 def note_items(lines, scope, R):
+    left, right = [], []
+    for l in lines:   # numbered notes set in two columns: the left column first
+        ws = l['words']
+        k = next((k for k in range(1, len(ws)) if NUMNOTE_RE.fullmatch(ws[k]['text'])
+                  and ws[k]['x0'] - ws[k - 1]['x1'] > 9), None)
+        if k and NUMNOTE_RE.fullmatch(ws[0]['text']):
+            right.append(dict(l, words=ws[k:], x0=ws[k]['x0']))
+            l = dict(l, words=ws[:k], x1=ws[k - 1]['x1'])
+        left.append(l)
     notes = []
-    for l in lines:
-        m = MARKER_RE.match(l['words'][0]['text'])
+    for l in left + right:
+        m = MARKER_RE.match(l['words'][0]['text']) or NUMNOTE_RE.fullmatch(l['words'][0]['text'])
         if m:
             w0 = l['words'][0]
-            rest = w0['text'][len(m.group(1)):]
+            rest = w0['text'][len(m.group()):]
             words = ([dict(w0, text=rest)] if rest else []) + l['words'][1:]
-            notes.append({'marker': m.group(1), 'scope': scope, 'lines': [dict(l, words=words)]})
+            notes.append({'marker': m.group(), 'scope': scope, 'lines': [dict(l, words=words)]})
         elif notes:
             notes[-1]['lines'].append(l)
+        else:   # a note without a marker
+            notes.append({'marker': '', 'scope': scope, 'lines': [l]})
     for n in notes:   # keep the note's own line breaks where a line stops short
         tok, run = [], []
         for k, l in enumerate(n['lines']):
@@ -1804,7 +1928,7 @@ def parse_pdf(path):
 
     for pno, lines in enumerate(pages):
         R = rights[pno]
-        items = page_items(chunks_of(lines, thr), L, R)
+        items = page_items(chunks_of(lines, thr), L, R, rules[pno])
         # photographs go where they are on the page: before the first item below them
         flow = sorted([(min(l['top'] for l in it[1]), 1, n) for n, it in enumerate(items)] +
                       [(top, 0, k) for top, k in pics[pno]])
@@ -1821,7 +1945,8 @@ def parse_pdf(path):
             elif kind == 'table':
                 _, tlines, tnotes = item
                 b = {'t': 'table', 'table': pdf_table(tlines, rules[pno]), 'pages': {pno}}
-                b['table'].raw = ('pdf', path, pno, crop_box(tlines, lines, rules[pno], heights[pno]))
+                b['table'].raw = ('pdf', path, pno, crop_box(tlines, lines, rules[pno], heights[pno]),
+                                  table_ink(tlines, rules[pno]))
                 blocks.append(b)
                 notes += note_items(tnotes, b, R)
             else:
@@ -1887,7 +2012,7 @@ def parse_pdf(path):
                 b['tok'] = [(t, st.replace('b', '')) for t, st in b['tok']]
         elif b['t'] == 'li':
             b['paras'] = [join_lines([words_tokens(l['words']) for l in ls]) for ls in b['paras']]
-    return blocks, notes
+    return join_split_tables(blocks, notes), notes
 
 
 # --------------------------------------------------------------------------
@@ -1958,6 +2083,8 @@ def link_notes(slug, blocks, notes):
             if not scope['table'].wide:   # image tables get their links below the image
                 apply(scope, n['marker'], n['id'], n['refs'], once=False)
             continue
+        if not n['marker']:   # nothing in the text to link it from
+            continue
         cands = [b for b in blocks if b['t'] in ('p', 'h2', 'li', 'table')
                  and not (b['t'] == 'table' and b['table'].wide)
                  and (scope is None or scope[1] in b.get('pages', ()))]
@@ -1993,20 +2120,58 @@ def png_bytes(img):
     return buf.getvalue()
 
 
+def squeeze(used, gap):
+    """Indexes of the columns to keep: every used one, and at most `gap` of
+    each run of unused ones."""
+    keep, run = [], 0
+    for c, u in enumerate(used):
+        run = 0 if u else run + 1
+        if run <= gap:
+            keep.append(c)
+    return keep
+
+
 def table_image(t):
     """Render a wide table: PDF tables are cropped from the page itself, the
     typewritten tables of 1987/1989 are redrawn in a monospaced font."""
+    # The image is scaled to the screen's width, so every bit of width saved
+    # makes the type larger: wide empty stretches between the columns (and the
+    # dot leaders running through them) are cut down to a narrow gap.
     if t.raw[0] == 'pdf':
-        _, path, pno, (x0, top, x1, bot) = t.raw
+        _, path, pno, (x0, top, x1, bot), ink = t.raw
         scale = 3.0
         doc = pdfium.PdfDocument(path)
         page = doc[pno]
         img = page.render(scale=scale).to_pil().convert('L')
         page.close()
         doc.close()
-        return img.crop((int(x0 * scale), int(top * scale), int(x1 * scale) + 1, int(bot * scale) + 1))
+        img = img.crop((int(x0 * scale), int(top * scale), int(x1 * scale) + 1, int(bot * scale) + 1))
+        used = [any(a - 1.5 <= x0 + (c + 0.5) / scale <= b + 1.5 for a, b in ink) for c in range(img.width)]
+        keep = squeeze(used, int(10 * scale))
+        out, k = Image.new('L', (len(keep), img.height), 255), 0
+        runs = []   # paste the kept columns run by run
+        for c in keep:
+            if runs and runs[-1][1] == c:
+                runs[-1][1] = c + 1
+            else:
+                runs.append([c, c + 1])
+        for a, b in runs:
+            out.paste(img.crop((a, 0, b, img.height)), (k, 0))
+            k += b - a
+        return out.resize((round(out.width * CONDENSE), out.height), Image.LANCZOS)
     lines = t.raw[1]
-    size, pad = 30, 24
+    rule = [bool(re.fullmatch(r'\s*[-=][-= ]*', ltext(l))) for l in lines]
+    soft = [set() for _ in lines]   # columns that are blank or a dot leader
+    for k, l in enumerate(lines):
+        text = ltext(l)
+        soft[k] = {i for i, ch in enumerate(text) if ch == ' ' or rule[k]}
+        for m in re.finditer(r'(?:\.\s?){3,}', text):
+            soft[k] |= set(range(m.start(), m.end()))
+    width = max(len(ltext(l)) for l in lines)
+    used = [any(c < len(l) and c not in s for l, s in zip(lines, soft)) for c in range(width)]
+    keep = squeeze(used, 3)
+    lines = [[l[c] if c < len(l) else (' ', '') for c in keep] for l in lines]
+    size, pad = 30, 12
     faces = {'': font(['LiberationMono-Regular.ttf', 'DejaVuSansMono.ttf', 'FreeMono.ttf'], size),
              'i': font(['LiberationMono-Italic.ttf', 'DejaVuSansMono-Oblique.ttf', 'FreeMonoOblique.ttf'], size),
              'b': font(['LiberationMono-Bold.ttf', 'DejaVuSansMono-Bold.ttf', 'FreeMonoBold.ttf'], size)}
@@ -2019,7 +2184,7 @@ def table_image(t):
             if ch.strip():
                 face = faces['b' if 'b' in st else 'i' if 'i' in st else '']
                 draw.text((pad + col * adv, pad + row * size * 1.3), ch, font=face, fill=0)
-    return img
+    return img.resize((round(img.width * CONDENSE), img.height), Image.LANCZOS)
 
 
 def cover_image():
@@ -2054,9 +2219,9 @@ h2 { font-size: 1.12em; margin: 1.4em 0 0.6em 0; page-break-after: avoid; }
 h2.center, h2.essay { text-align: center; }
 h2.essay { font-size: 1.3em; margin-top: 2.5em; page-break-before: always; }
 p { margin: 0 0 0.5em 0; text-indent: 1.3em; }
-p.noindent, p.center, p.tsrc, p.tnotes, p.sep, .sig p, .li p, .notes p, nav p { text-indent: 0; }
+p.noindent, p.center, p.tsrc, p.tnote, p.sep, .sig p, .li p, .notes p, nav p { text-indent: 0; }
 p.center { text-align: center; }
-p.small, p.tsrc, p.tnotes { font-size: 0.88em; }
+p.small, p.tsrc, p.tnote { font-size: 0.88em; }
 p.sep { text-align: center; margin: 1em 0; }
 p.ednote { text-indent: 0; font-style: italic; font-size: 0.88em; margin: 0 1.5em 1.5em 1.5em; }
 .li { margin: 0 0 0.5em 2em; }
@@ -2181,18 +2346,14 @@ def chapter_html(ch, images):
                 name = f'{slug}-table{sum(n.startswith(slug + "-table") for n in images) + 1}.png'
                 images[name] = png_bytes(table_image(tb))
                 parts.append(f'<div class="tableimg"><img src="../images/{name}" alt="{esc("Table: " + tb.plain_text())}"/></div>')
-                if tb.notes:   # the image cannot link its asterisks, so link them here
-                    refs = []
-                    for n in tb.notes:
-                        n['refs'].append(n['id'])
-                        refs.append(f'<a class="nref" epub:type="noteref" id="r-{n["id"]}-{len(n["refs"])}" '
-                                    f'href="#{n["id"]}">{esc(n["marker"])}</a>')
-                    parts.append(f'<p class="tnotes">Table notes: {" ".join(refs)}</p>')
             else:
                 parts.append(table_html(tb))
-    if ch['notes']:
+            for n in tb.notes:   # a table's own notes stay right below it, as in the source
+                parts.append(f'<p class="tnote" id="{n["id"]}">{esc(n["marker"])} {to_html(n["tok"])}</p>')
+    notes = [n for n in ch['notes'] if not isinstance(n['scope'], dict)]
+    if notes:
         parts.append('<section class="notes">\n<h2>Notes</h2>')
-        for n in ch['notes']:
+        for n in notes:
             back = f'<a href="#r-{n["id"]}-1">{esc(n["marker"])}</a>' if n['refs'] else esc(n['marker'])
             parts.append(f'<p id="{n["id"]}">{back} {to_html(n["tok"])}</p>')
         parts.append('</section>')
@@ -2372,6 +2533,8 @@ def check(chapters, docs, sources, paths):
         ops = difflib.SequenceMatcher(None, src, out, autojunk=False).get_opcodes()
         o_join = ' ' + ' '.join(out) + ' '
         added = [(j, out[j]) for op, i1, i2, j1, j2 in ops if op in ('insert', 'replace') for j in range(j1, j2)]
+        # words left out on purpose (the title and headings repeated over a table's second page)
+        dropped = Counter(tokens_of(' '.join(b.get('dropped', '') for b in ch['blocks'])))
         missing, moved = [], 0
         for op, i1, i2, j1, j2 in ops:
             run = src[i1:i2]
@@ -2379,6 +2542,12 @@ def check(chapters, docs, sources, paths):
                 continue                       # identical, or the same letters split differently
             if set(run) == {'o'}:
                 continue                       # a list bullet typed as the letter o; the chapter has a real bullet
+            left = dropped.copy()
+            while run and left[run[-1]] > 0:   # a run that ends in words left out on purpose
+                left[run[-1]] -= 1
+                run = run[:-1]
+            if not run:
+                continue
             if ' ' + ' '.join(run) + ' ' not in o_join and \
                     Counter(run) - Counter(w for j, w in added if abs(j - j1) < 150):
                 missing.append(f'({len(run)} words) ' + ' '.join(run) if len(run) > 20 else ' '.join(run))
