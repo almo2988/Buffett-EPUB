@@ -102,6 +102,9 @@ SUBTOC = {'owners1999': [r'^PURCHASE-ACCOUNTING ADJUSTMENTS$'],
           'owners1996': [r'^PURCHASE-ACCOUNTING ADJUSTMENTS$'],
           '2014': [r'Past, Present and Future', r'Vice Chairman']}
 ESSAYS = {'2014'}
+# A letter that a page of its own precedes (2023: the tribute to Charlie Munger):
+# the letter's letterhead becomes a heading on a new page, in the contents under this name.
+LETTER_STARTS = {'2023': 'Letter to the Shareholders'}
 # Descriptions (alt text) of the pictures in the PDFs, by (slug, n-th picture of the chapter).
 PHOTOS = {('2010', 1): 'Facsimile of a typewritten letter from Ernest Buffett to \u201cFred & Catherine\u201d about the '
                        '$1,000 cash reserve he set aside for them, signed \u201cDad\u201d',
@@ -160,7 +163,7 @@ def decode(raw):
 
 # --------------------------------------------------------------------------
 # Inline text: a list of (text, style) tokens. Style flags: b=bold, i=italic,
-# S=superscript, s=subscript, m=small. 'R:<note id>:<n>' marks a note reference
+# S=superscript, s=subscript, m=small. 'R:<note id>:<n>[:S]' marks a (raised) note reference
 # and 'br' a forced line break.
 # --------------------------------------------------------------------------
 
@@ -203,8 +206,9 @@ def to_html(tokens):
     parts = []
     for t, st in merge(tokens):
         if st.startswith('R:'):
-            _, fid, n = st.split(':')
-            parts.append(f'<a class="nref" epub:type="noteref" id="r-{fid}-{n}" href="#{fid}">{esc(t)}</a>')
+            _, fid, n, *raised = st.split(':')
+            mark = f'<sup>{esc(t)}</sup>' if raised else esc(t)
+            parts.append(f'<a class="nref" epub:type="noteref" id="r-{fid}-{n}" href="#{fid}">{mark}</a>')
             continue
         if st == 'br':
             parts.append('<br/>')
@@ -281,7 +285,7 @@ def join_lines(lines_tokens):
 # --------------------------------------------------------------------------
 
 UNIT_RE = re.compile(r'\((?:in |dollars in )?\$? ?(?:millions|thousands|billions)\)|\(\d+s omitted\)')
-NUM_RE = re.compile(r'^(\$\s?)?\(?\$?\s?[\d,]*\.?\d+\)?%?(\s?\*{1,3}|(\(\w\))+)?$|^N/A$|^[\u2014\u2013-]$|^\(\d\)-\(\d\)$|^\(\d\)$')
+NUM_RE = re.compile(r'^(\$\s?)?\(?\$?\s?[\d,]*\.?\d+\)?%?(\s?\*{1,3}|(\(\w\))+)?$|^N(/A|\.A\.)$|^[\u2014\u2013-]$|^\(\d\)-\(\d\)$|^\(\d\)$')
 YEAR_RE = re.compile(r'^(19|20)\d\d\b')
 
 
@@ -323,7 +327,7 @@ class Table:
                     found.setdefault((above[-1], c), []).append(y)
         for (i, c), ys in found.items():
             ys.sort()
-            self.rules.setdefault(i, {})[c] = 1 + any(b - a > 1.2 for a, b in zip(ys, ys[1:]))
+            self.rules.setdefault(i, {})[c] = 1 + any(b - a > 0.7 for a, b in zip(ys, ys[1:]))   # (some 1pt apart)
         if len(spans) > 2:
             space = sorted(spans[i][0] - spans[i - 1][1] for i in range(1, len(spans)))
             line = sorted(b - t for t, b in spans)[len(spans) // 2]
@@ -1427,6 +1431,7 @@ ABBREV_RE = re.compile(r'\b(Inc|Co|Corp|Cos|Ltd|Bros|Mfg|Jr|Sr)$')
 GLYPHS = {'Symbol': {'¾': '—', '\uf8e7': '—', '⎯': '—', '·': BULLET, 'â': '®', 'ã': '©', 'ä': '™'},
           'IIISpecialChar': {'‹': BULLET, 'Š': BULLET},
           'TimesNewRoman': {'\ue83a': '–', '―': '—'}}
+MARK_WIDTHS = {'®': 0.79, '©': 0.79, '™': 0.89}   # in ems, as the Symbol font sets them
 HEAVY_FONTS = ('FranklinGothic-Roman',)   # the 2023 tribute's emphasis, in a text of FranklinGotMdITC
 WORD_GAP = 0.08   # a gap wider than this, in ems, separates two words
 
@@ -1441,6 +1446,8 @@ def pdf_glyphs(page):
         font = font_name(c['fontname'])
         fix = next((m for f, m in GLYPHS.items() if font.startswith(f)), {})
         c['text'] = fix.get(c['text'], c['text']).replace('(cid:129)', BULLET)
+        if c['x1'] - c['x0'] < 0.01 and c['text'] in MARK_WIDTHS:   # a mark the PDF gives no width:
+            c['x1'] = c['x0'] + MARK_WIDTHS[c['text']] * c['size']      # its room is no word gap ("NetJets®)")
     return page
 
 
@@ -1906,7 +1913,7 @@ def parse_pdf(path):
     strip_furniture(pages, heights)
     L, rights, thr = doc_layout(pages, body)
     pics = pdf_photos(path)
-    blocks, notes = [], []
+    blocks, notes, footers = [], [], []
 
     def text_block(chunk, pno, R):
         """A chunk of prose lines -> paragraphs, list items, headings, signatures."""
@@ -1922,9 +1929,10 @@ def parse_pdf(path):
             return [{'t': 'p', 'cls': 'center', 'lines': chunk, 'pages': {pno}}]
         italic = all('i' in w['st'] or not re.search(r'\w', w['text']) for l in chunk for w in l['words'])
         heading = one and len(t) <= 80 and not t.endswith(':') and not t.endswith('.')
-        # italic (or bold italic) at the margin: a sub-heading under a bold one
+        # italic at the margin: a sub-heading under a bold one; bold italic ranks
+        # between the two (2025: "Equity Investments" above "Pilot")
         if heading and italic and x0 < L + 5 and not small:
-            return [{'t': 'h2', 'level': 3, 'cls': '', 'lines': chunk, 'pages': {pno}}]
+            return [{'t': 'h2', 'level': 3 if bold else 4, 'cls': '', 'lines': chunk, 'pages': {pno}}]
         if heading and (bold or caps or chunk[0]['size'] >= 1.4 * body):   # (or set in display type)
             return [{'t': 'h2', 'cls': 'center' if centered and x0 > L + 20 else '', 'lines': chunk, 'pages': {pno}}]
         right = L + 0.4 * (R - L)
@@ -2018,6 +2026,9 @@ def parse_pdf(path):
             kind = item[0]
             if kind == 'sep':
                 blocks.append({'t': 'sep'})
+            elif kind == 'note' and not MARKER_RE.match(item[1][0]['text']):
+                # a note without a marker, under the footnote rule: placed below
+                footers.append({'t': 'p', 'cls': 'tnote', 'lines': item[1], 'pages': {pno}})
             elif kind == 'note':
                 notes += note_items(item[1], ('page', pno), R)
             elif kind == 'table':
@@ -2056,8 +2067,10 @@ def parse_pdf(path):
                             kind = 'seps' if m['t'] == 'sep' else 'centers'
                             blocks[k - 1].setdefault(kind, set()).add(len(blocks[k - 1]['paras']) - 1)
                         del blocks[k:]
-                    # (not a one-line paragraph that introduces what follows: "Now to some good news:")
-                    intro = b['t'] == 'p' and len(b['lines']) == 1 and b['lines'][0]['text'].rstrip().endswith(':')
+                    # (not a one-line paragraph that introduces what follows: "Now to some good news:",
+                    # or that a table follows directly: "Below we show the record of ...")
+                    intro = b['t'] == 'p' and len(b['lines']) == 1 and (b['lines'][0]['text'].rstrip().endswith(':') or (
+                        b is new[-1] and n + 1 < len(items) and items[n + 1][0] == 'table'))
                     if b['t'] == 'p' and blocks and blocks[-1]['t'] == 'li' and x0 >= blocks[-1]['indent'] - 4 \
                             and not intro:
                         blocks[-1]['paras'].append(b['lines'])
@@ -2095,6 +2108,16 @@ def parse_pdf(path):
                 last_line['x1'] >= R - 6 and (not re.search(r'[.!?:;]\W*$', last_line['text'])
                                               or said.count('(') > said.count(')')))
 
+    for f in footers:   # after the paragraph on its page that points to it ("listed below"), or the page's last
+        pno = min(f['pages'])
+        on = [k for k, b in enumerate(blocks) if pno in b.get('pages', ())]
+        said = lambda b: ' '.join(l['text'] for ls in ([b['lines']] if b['t'] == 'p' else b.get('paras', [])) for l in ls)
+        at = next((k for k in on if blocks[k]['t'] in ('p', 'li') and re.search(r'\bbelow\b', said(blocks[k]))), on[-1] if on else len(blocks) - 1)
+        blocks.insert(at + 1, f)
+    if not any(b.get('level') == 3 for b in blocks):   # italic alone is the next level down
+        for b in blocks:
+            if b.get('level') == 4:
+                b['level'] = 3
     stack = []   # nesting of list items, from the marker positions
     for b in blocks:
         if b['t'] != 'li':
@@ -2142,7 +2165,7 @@ def link_marker(tokens, marker, fid, refs):
                 continue
             refs.append(fid)
             out.append((t[pos:m.start() + len(m.group()) - len(marker)], st))
-            out.append((marker, f'R:{fid}:{len(refs)}'))
+            out.append((marker, f'R:{fid}:{len(refs)}' + (':S' if 'S' in st else '')))   # (raised in the source)
             pos = m.end()
             found += 1
         out.append((t[pos:], st))
@@ -2327,6 +2350,7 @@ h1 { font-size: 1.5em; text-align: center; margin: 1.5em 0 1.2em 0; page-break-b
 h2 { font-size: 1.12em; margin: 1.4em 0 0.6em 0; page-break-after: avoid; }
 h2.center, h2.essay { text-align: center; }
 h3 { font-size: 1em; margin: 1.2em 0 0.5em 0; page-break-after: avoid; }
+h4 { font-size: 1em; font-weight: normal; margin: 1em 0 0.4em 0; page-break-after: avoid; }
 h2.essay { font-size: 1.3em; margin-top: 2.5em; page-break-before: always; }
 p { margin: 0 0 0.5em 0; text-indent: 1.3em; }
 p.noindent, p.center, p.tsrc, p.tnote, p.sep, .sig p, .li p, .notes p, nav p { text-indent: 0; }
@@ -2435,7 +2459,7 @@ def chapter_html(ch, images):
             listed = any(re.search(p, text) for p in SUBTOC.get(slug, []))
             h = f'h{b.get("level", 2)}'   # h3: a sub-heading, not in the contents
             if listed or TOC_SECTIONS and h == 'h2':
-                sub.append((hid, text.title() if text.isupper() else text))
+                sub.append((hid, b.get('toc') or (text.title() if text.isupper() else text)))
             if listed and slug in ESSAYS:
                 cls = 'essay'
             cls = f' class="{cls}"' if cls else ''
@@ -2722,6 +2746,9 @@ def main():
         else:
             raw = open(path, 'rb').read()
             blocks, notes = parse_html(raw)
+        if slug in LETTER_STARTS:
+            b = next(b for b in blocks if b['t'] == 'p' and LETTERHEAD_RE.match(plain(b['tok']).strip()))
+            b.update(t='h2', cls='essay', toc=LETTER_STARTS[slug], tok=[(t, st.replace('b', '')) for t, st in b['tok']])
         link_notes(slug, blocks, notes)
         chapters.append({'slug': slug, 'title': title, 'blocks': blocks, 'notes': notes})
     docs, images = write_epub(chapters, args.out)
