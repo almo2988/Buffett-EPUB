@@ -8,7 +8,10 @@ and 2014 shareholder letters from berkshirehathaway.com, turns them into
 clean chapters and packages them as EPUB 3 (with an NCX for older readers).
 
     pip install requests brotli pdfplumber pillow
-    python3 build_epub.py [--cache DIR] [--out output/Buffett_Essentials.epub]
+    python3 build_epub.py [--edition essentials|complete] [--cache DIR] [--out PATH]
+
+--edition complete builds "Buffett Complete" instead: every shareholder
+letter on the site (1977 onwards), with the Owner's Manual as an appendix.
 
 The site serves its HTML pages Brotli-compressed, hence `brotli`.
 Downloads are cached in --cache (default ~/.cache/buffett-epub), never in
@@ -23,6 +26,7 @@ import io
 import os
 import re
 import sys
+import time
 import uuid
 import zipfile
 from collections import Counter
@@ -50,6 +54,30 @@ CHAPTERS = [  # (slug, chapter title, source URL)
     ('2008', '2008 Shareholder Letter', SITE + 'letters/2008ltr.pdf'),
     ('2014', '2014 Shareholder Letter', SITE + 'letters/2014ltr.pdf'),
 ]
+COVER = ('BUFFETT', 'ESSENTIALS', 'Selected Letters', 'Owner\u2019s Manual \u00b7 1987 \u00b7 1989 \u00b7 2006 \u00b7 2008 \u00b7 2014')
+OUT_NAME = 'Buffett_Essentials.epub'
+
+# The complete edition: every letter in berkshirehathaway.com/letters/letters.html.
+# Through 1997 the letters are HTML pages; from 1998 on they are PDFs (1998-2001
+# also exist as HTML, but those pages have lost the headings and tables).
+FIRST_LETTER, LAST_LETTER = 1977, 2025
+LETTER_PDFS = {1998: 'letters/1998pdf.pdf', 1999: 'letters/final1999pdf.pdf', 2000: 'letters/2000pdf.pdf',
+               2001: 'letters/2001pdf.pdf', 2002: 'letters/2002pdf.pdf'}
+LETTER_TITLES = {2025: '2025 Shareholder Letter (Greg Abel)'}
+
+
+def letter_chapter(year):
+    url = LETTER_PDFS.get(year) or (f'letters/{year}.html' if year < 1998 else f'letters/{year}ltr.pdf')
+    return str(year), LETTER_TITLES.get(year, f'{year} Shareholder Letter'), SITE + url
+
+
+EDITIONS = {
+    'essentials': {'title': TITLE, 'chapters': CHAPTERS, 'cover': COVER, 'out': OUT_NAME},
+    'complete': {'title': f'Buffett Complete: Shareholder Letters {FIRST_LETTER}\u2013{LAST_LETTER}',
+                 'chapters': [letter_chapter(y) for y in range(FIRST_LETTER, LAST_LETTER + 1)] + CHAPTERS[:3],
+                 'cover': ('BUFFETT', 'COMPLETE', 'Shareholder Letters', f'{FIRST_LETTER} \u2013 {LAST_LETTER}'),
+                 'out': 'Buffett_Complete.epub'},
+}
 # A short editor's note at the top of a chapter, set apart from the source text.
 EDNOTES = {'owners1999': 'This January 1999 edition of the Owner\u2019s Manual is reproduced from '
                          'berkshirehathaway.com/owners.html. It includes the Introduction and the section '
@@ -97,6 +125,7 @@ def download(url, dest):
                  f'{r.headers.get("content-encoding")!r}; is the brotli package installed?). Stopping.')
     with open(dest, 'wb') as f:
         f.write(data)
+    time.sleep(0.5)   # the complete edition fetches some fifty files; do not hammer the site
     return dest
 
 
@@ -1400,12 +1429,13 @@ def cover_image():
     def centred(text, y, f, fill=20):
         w = draw.textlength(text, font=f)
         draw.text(((W - w) / 2, y), text, font=f, fill=fill)
-    centred('BUFFETT', 640, font(serif_b, 190))
-    centred('ESSENTIALS', 860, font(serif_b, 190))
+    top, second, subtitle, foot = COVER
+    centred(top, 640, font(serif_b, 190))
+    centred(second, 860, font(serif_b, 190))
     draw.line((W / 2 - 260, 1150, W / 2 + 260, 1150), fill=60, width=4)
-    centred('Selected Letters', 1210, font(serif_i, 110))
-    centred('Warren E. Buffett', 1900, font(serif, 100))
-    centred('Owner’s Manual · 1987 · 1989 · 2006 · 2008 · 2014', 2080, font(serif, 52), 90)
+    centred(subtitle, 1210, font(serif_i, 110))
+    centred(AUTHOR, 1900, font(serif, 100))
+    centred(foot, 2080, font(serif, 52), 90)
     return img
 
 
@@ -1725,18 +1755,34 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--cache', default=os.path.expanduser('~/.cache/buffett-epub'),
                     help='where downloaded sources are kept (outside the repository)')
-    ap.add_argument('--out', default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                                  'output', 'Buffett_Essentials.epub'))
+    ap.add_argument('--edition', choices=sorted(EDITIONS), default='essentials',
+                    help='essentials: the selected letters; complete: every letter since 1977')
+    ap.add_argument('--out', help='where to write the EPUB (default: output/ next to the script)')
+    ap.add_argument('--only', metavar='SLUGS', help='build just these chapters, e.g. 1983,1986 '
+                    '(for working on the converter; the book is written to output/partial.epub)')
+    ap.add_argument('--dump', metavar='DIR', help='also write each chapter as DIR/<slug>.xhtml, '
+                    'to compare the converter\u2019s output before and after a change')
     args = ap.parse_args()
+    global TITLE, CHAPTERS, COVER
+    edition = EDITIONS[args.edition]
+    TITLE, CHAPTERS, COVER = edition['title'], edition['chapters'], edition['cover']
+    only = set(args.only.split(',')) if args.only else None
+    if only and only - {c[0] for c in CHAPTERS}:
+        sys.exit(f'ERROR: --only: no such chapter(s) in this edition: {", ".join(sorted(only - {c[0] for c in CHAPTERS}))}')
+    if not args.out:
+        args.out = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'output',
+                                'partial.epub' if only else edition['out'])
     os.makedirs(args.cache, exist_ok=True)
     paths, sources = {}, {}
-    for slug, title, url in CHAPTERS:
+    for slug, title, url in CHAPTERS:   # all of them, even with --only: the hyphenation
         paths[slug] = download(url, os.path.join(args.cache, slug + os.path.splitext(url)[1]))
-        sources[slug] = source_text(paths[slug])
+        sources[slug] = source_text(paths[slug])   # vocabulary comes from the whole edition
     build_vocab(sources.values())
 
     chapters = []
     for slug, title, url in CHAPTERS:
+        if only and slug not in only:
+            continue
         print(f'Converting {title} ...')
         path = paths[slug]
         if path.endswith('.pdf'):
@@ -1747,6 +1793,11 @@ def main():
         link_notes(slug, blocks, notes)
         chapters.append({'slug': slug, 'title': title, 'blocks': blocks, 'notes': notes})
     docs, images = write_epub(chapters, args.out)
+    if args.dump:
+        os.makedirs(args.dump, exist_ok=True)
+        for ch, (_, doc) in zip(chapters, docs):
+            with open(os.path.join(args.dump, ch['slug'] + '.xhtml'), 'w', encoding='utf-8') as f:
+                f.write(doc)
     tables = [b['table'] for ch in chapters for b in ch['blocks'] if b['t'] == 'table']
     print(f'Wrote {args.out}: {len(chapters)} chapters, {sum(not t.wide for t in tables)} HTML tables, '
           f'{sum("-table" in n for n in images)} tables as images, '
