@@ -835,29 +835,55 @@ def assemble_table(seg_rows, header_frags, gap, indent_unit, pos=None, rules=Non
 BULLET = '•'
 MARKER_RE = re.compile(r'^(\*{1,3}|†|‡)')
 SEP_RE = re.compile(r'^(\*\s*){3,}$')
-LISTMARK_RE = re.compile(r'^\(?(\d{1,2}|[ivx]{1,5})[.)]$')
+LISTMARK_RE = re.compile(r'^\(?(\d{1,2}|[ivx]{1,5})[.)]$|^\([a-h]\)$')
 DATE_RE = re.compile(r'^(January|February|March|April|May|June|July|August|September|October|'
                      r'November|December) \d{1,2}, \d{4}$')
 LETTERHEAD_RE = re.compile(r'^BERKSHIRE HATHAWAY INC\.?$')
-FRACTIONS = {'1/2': '½', '1/4': '¼', '3/4': '¾', '1/3': '⅓', '2/3': '⅔'}
+FRACTIONS = {'1/2': '½', '1/4': '¼', '3/4': '¾', '1/3': '⅓', '2/3': '⅔', '1/8': '⅛'}
 ABBREV_RE = re.compile(r'\b(Inc|Co|Corp|Cos|Ltd|Bros|Mfg|Jr|Sr)$')
 
 
+# Characters that come through as the wrong code point, by font. Text in the
+# Symbol font is read by its byte (0xBE, the horizontal line these letters use
+# as a dash, reads as '¾') or as a private-use character; IIISpecialChar draws
+# its '‹' and 'Š' as bullets; a TimesNewRoman subset in 2001-2 has its own dashes.
+GLYPHS = {'Symbol': {'¾': '—', '\uf8e7': '—', '⎯': '—', '·': BULLET, 'â': '®', 'ã': '©', 'ä': '™'},
+          'IIISpecialChar': {'‹': BULLET, 'Š': BULLET},
+          'TimesNewRoman': {'\ue83a': '–', '―': '—'}}
+WORD_GAP = 0.08   # a gap wider than this, in ems, separates two words
+
+
+def font_name(fontname):
+    return re.sub(r'^[A-Z]{6}\+', '', fontname)   # without the subset tag "ABCDEF+"
+
+
+def pdf_glyphs(page):
+    """Correct, in place, the page's characters that its fonts misreport."""
+    for c in page.chars:
+        font = font_name(c['fontname'])
+        fix = next((m for f, m in GLYPHS.items() if font.startswith(f)), {})
+        c['text'] = fix.get(c['text'], c['text']).replace('(cid:129)', BULLET)
+    return page
+
+
 def pdf_word(w):
-    font = w['fontname'].split('+')[-1]
-    text = w['text'].replace('(cid:129)', BULLET).replace('\u00a0', ' ')
-    if font.startswith('IIISpecialChar') and text == '‹':
-        text = BULLET   # this font draws its '‹' glyph as a bullet
-    st = ('b' if 'Bold' in font else '') + ('i' if 'Italic' in font or 'Oblique' in font else '')
+    font = font_name(w['fontname'])
+    text = w['text'].replace('\u00a0', ' ')
+    st = ('b' if 'Bold' in font else '') + ('i' if re.search(r'Italic|Oblique|BoldIt', font) else '')
     return dict(text=text, x0=w['x0'], x1=w['x1'], top=w['top'], bottom=w['bottom'], size=w['size'], st=st)
 
 
 def page_lines(page, body):
     """Words grouped into lines by baseline; small raised or lowered words
     become super/subscripts of the line they sit on."""
-    words = [pdf_word(w) for w in page.extract_words(x_tolerance=1.5, y_tolerance=2,
-                                                     extra_attrs=['fontname', 'size'])]
+    words = [pdf_word(w) for w in pdf_glyphs(page).extract_words(x_tolerance_ratio=WORD_GAP, y_tolerance=2,
+                                                                 extra_attrs=['fontname', 'size'])]
     words = [w for w in words if w['text'].strip()]
+    for k in range(len(words) - 1, 0, -1):   # dot leaders stay on their word ("Corp.......")
+        a, b = words[k - 1], words[k]
+        if re.fullmatch(r'\.{3,}', b['text']) and a['st'] == b['st'] and abs(a['bottom'] - b['bottom']) < 0.5 and 0 <= b['x0'] - a['x1'] <= 1.5:
+            words[k - 1] = dict(a, text=a['text'] + b['text'], x1=b['x1'])
+            del words[k]
     lines = []
     for w in sorted((w for w in words if w['size'] >= 0.8 * body), key=lambda w: w['bottom']):
         if lines and w['bottom'] - lines[-1]['base'] <= 3.0:
@@ -890,21 +916,22 @@ def page_lines(page, body):
 
 def words_tokens(words):
     """Words of one line -> tokens. A space is inserted wherever the PDF leaves
-    a gap; superscript fractions (1⁄2) become single characters."""
+    a gap; fractions set as a raised numerator, a slash and a denominator
+    (1⁄2, or ¹/₈ with a plain slash) become single characters."""
     ws, k = [], 0
     while k < len(words):
         w = words[k]
-        if (k + 2 < len(words) and words[k + 1]['text'] == '⁄' and 'S' in w['st']
+        if (k + 2 < len(words) and words[k + 1]['text'] in '⁄/' and 'S' in w['st']
                 and w['text'].isdigit() and words[k + 2]['text'].isdigit()):
             frac = f"{w['text']}/{words[k + 2]['text']}"
             w = dict(w, text=FRACTIONS.get(frac, frac.replace('/', '⁄')), x1=words[k + 2]['x1'],
-                     st=w['st'].replace('S', ''), glue=bool(ws) and w['x0'] - ws[-1]['x1'] < 3)
+                     st=w['st'].replace('S', ''), glue=bool(ws) and ws[-1]['text'][-1].isdigit() and w['x0'] - ws[-1]['x1'] < 3)
             k += 2
         ws.append(w)
         k += 1
     toks, prev = [], None
     for w in ws:
-        if prev is not None and w['x0'] - prev['x1'] > 0.8 and not w.get('glue'):
+        if prev is not None and w['x0'] - prev['x1'] > WORD_GAP * max(w['size'], prev['size']) and not w.get('glue'):
             toks.append((' ', space_style(prev['st'], w['st'])))
         toks.append((w['text'], w['st']))
         prev = w
@@ -969,12 +996,16 @@ def headerish(line, L, R):
     return line['x1'] - line['x0'] < 0.45 * (R - L) and line['x0'] > L + 45
 
 
-def starts_item(chunk, k):
-    """Is line k of the chunk the start of a bulleted or numbered item?"""
+def starts_item(chunk, k, R=None):
+    """Is line k of the chunk the start of a bulleted or numbered item? Not
+    when the line above starts at the same place and runs to the right margin
+    (R): that is a running paragraph whose line happens to start with '(2)'."""
     ws = chunk[k]['words']
     if ws[0]['text'] == BULLET:
         return True
     if len(ws) < 2 or not LISTMARK_RE.match(ws[0]['text']):
+        return False
+    if R and k > 0 and abs(chunk[k - 1]['x0'] - chunk[k]['x0']) < 2 and chunk[k - 1]['x1'] >= R - 3:
         return False
     hanging = k + 1 < len(chunk) and abs(chunk[k + 1]['x0'] - ws[1]['x0']) < 3
     return ws[1]['x0'] - ws[0]['x1'] >= 4 or hanging
@@ -1212,14 +1243,14 @@ def parse_pdf(path):
         paras = [[0]]
         for k in range(1, len(chunk)):
             prev, l = chunk[k - 1], chunk[k]
-            if starts_item(chunk, k) or (l['x0'] > prev['x0'] + 12 and prev['x1'] < R - 25
-                                         and not starts_item(chunk, k - 1)):
+            if starts_item(chunk, k, R) or (l['x0'] > prev['x0'] + 12 and prev['x1'] < R - 25
+                                         and not starts_item(chunk, k - 1, R)):
                 paras.append([k])
             else:
                 paras[-1].append(k)
         for idx in paras:
             ls = [chunk[k] for k in idx]
-            if starts_item(chunk, idx[0]):
+            if starts_item(chunk, idx[0], R):
                 first = ls[0]
                 mark = first['words'][0]['text']
                 ls = [dict(first, words=first['words'][1:], x0=first['words'][1]['x0'])] + ls[1:]
@@ -1288,7 +1319,10 @@ def parse_pdf(path):
         text = [b for b in blocks if b['t'] != 'img']
         if text and text[-1]['t'] in ('p', 'li'):
             last_line = (text[-1]['lines'] if text[-1]['t'] == 'p' else text[-1]['paras'][-1])[-1]
-            text[-1]['open'] = last_line['x1'] >= R - 1.0 or last_line['text'].endswith('-')
+            # (some pages set their last line a few points short: then it must
+            # also end mid-sentence)
+            text[-1]['open'] = last_line['x1'] >= R - 1.0 or last_line['text'].endswith('-') or (
+                last_line['x1'] >= R - 6 and not re.search(r'[.!?:;]\W*$', last_line['text']))
 
     stack = []   # nesting of list items, from the marker positions
     for b in blocks:
@@ -1743,8 +1777,8 @@ def source_text(path):
     pages = []
     with pdfplumber.open(path) as pdf:   # all words except page numbers
         for p in pdf.pages:
-            ws = p.extract_words(x_tolerance=1.5)
-            pages.append(' '.join(w['text'].replace('(cid:129)', BULLET) for w in ws if not (
+            ws = pdf_glyphs(p).extract_words(x_tolerance_ratio=WORD_GAP)
+            pages.append(' '.join(w['text'] for w in ws if not (
                 w['text'].isdigit() and w['top'] > 0.85 * p.height
                 and not any(v is not w and abs(v['bottom'] - w['bottom']) < 3 for v in ws))))
     return '\n'.join(pages)
@@ -1754,7 +1788,7 @@ def cached_source_text(path):
     """source_text(path), kept next to the download: reading fifty sources takes
     a minute. The file name carries a fingerprint of source_text itself, so a
     change to that function (or to decode) is not masked by an old result."""
-    stamp = hashlib.sha1((inspect.getsource(source_text) + inspect.getsource(decode)).encode()).hexdigest()[:10]
+    stamp = hashlib.sha1((inspect.getsource(source_text) + inspect.getsource(decode) + inspect.getsource(pdf_glyphs)).encode()).hexdigest()[:10]
     txt = f'{path}.{stamp}.txt'
     if os.path.exists(txt) and os.path.getmtime(txt) >= os.path.getmtime(path):
         with open(txt, encoding='utf-8') as f:
