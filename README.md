@@ -18,8 +18,8 @@ Berkshire's website when you run it and builds the EPUB on your computer.
 
 ## The easy way: ask Claude
 
-If you use [Claude Code](https://claude.com/claude-code), in the desktop app
-or the terminal, give it this prompt:
+Give this prompt to [Claude Code](https://claude.com/claude-code), in the
+desktop app or the terminal, or to a regular Claude chat:
 
 ```text
 Build the two Buffett EPUBs from https://github.com/almo2988/Buffett-EPUB:
@@ -31,11 +31,13 @@ any missing text.
 
 Building both books takes about four minutes.
 
-The same prompt can also work in a regular Claude chat, but only if Claude can
-run code there and reach the internet. That means turning on file creation
-(Settings > Capabilities) and allowing network access to `github.com` and
-`www.berkshirehathaway.com`, which isn't allowed by default. This hasn't been
-tested in a chat.
+In a chat, Claude has to be allowed to reach Berkshire's website first. In
+Settings > Capabilities, turn on file creation and allow network access to
+`www.berkshirehathaway.com` (or to all domains). With the default settings,
+the chat can download the code and install its requirements but not the
+letters, so the build stops at the first download. Once the site is allowed,
+a chat builds the same two books as Claude Code. Claude gives you the files to
+download.
 
 ## What's in Buffett Essentials
 
