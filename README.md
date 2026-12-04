@@ -46,7 +46,7 @@ Requires Python 3 (tested with 3.13).
 ```sh
 pip install requests brotli pdfplumber pillow
 python3 build_epub.py                      # Buffett Essentials
-python3 build_epub.py --edition complete   # Buffett Complete (about three minutes)
+python3 build_epub.py --edition complete   # Buffett Complete (about four minutes)
 ```
 
 The book is written to `output/Buffett_Essentials.epub` or
@@ -57,9 +57,10 @@ The book is written to `output/Buffett_Essentials.epub` or
 - `--cache DIR`: where the downloaded sources are kept (default `~/.cache/buffett-epub`)
 
 Two more options are for working on the converter itself: `--only 1983,1986`
-builds just those chapters, which takes seconds, and `--dump DIR` also writes
-each chapter as an XHTML file, so that the output before and after a change
-can be compared with `diff`.
+builds just those chapters, and `--dump DIR` also writes each chapter as an
+XHTML file, so that the output before and after a change can be compared with
+`diff`. A build with `--only` still downloads and reads every source of the
+edition the first time; after that it takes seconds.
 
 To read it on a Kindle, use [Send to Kindle](https://www.amazon.com/sendtokindle),
 which accepts EPUB files.

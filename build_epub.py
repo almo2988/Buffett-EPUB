@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Build "Buffett Essentials: Selected Letters" as an EPUB for Kindle.
+"""Build Warren Buffett's shareholder letters as an EPUB for Kindle: "Buffett Essentials" or "Buffett Complete".
 
-Downloads the Owner's Manual (the current edition, plus the January 1999 and
+"Buffett Essentials: Selected Letters" (the default) downloads the Owner's Manual (the current edition, plus the January 1999 and
 original June 1996 editions, which still have the "Purchase-Accounting
 Adjustments" section and passages later cut) and the 1987, 1989, 2006, 2008
 and 2014 shareholder letters from berkshirehathaway.com, turns them into
@@ -10,8 +10,9 @@ clean chapters and packages them as EPUB 3 (with an NCX for older readers).
     pip install requests brotli pdfplumber pillow
     python3 build_epub.py [--edition essentials|complete] [--cache DIR] [--out PATH]
 
---edition complete builds "Buffett Complete" instead: every shareholder
-letter on the site (1977 onwards), with the Owner's Manual as an appendix.
+--edition complete builds "Buffett Complete: Shareholder Letters" instead:
+every shareholder letter on the site (1977 onwards), with the three editions
+of the Owner's Manual as an appendix.
 
 The site serves its HTML pages Brotli-compressed, hence `brotli`.
 Downloads are cached in --cache (default ~/.cache/buffett-epub), never in
@@ -171,6 +172,13 @@ def esc(s):
     return html.escape(s, quote=True)
 
 
+def restyle(tokens, drop):
+    """The tokens without the style flags in drop (line breaks and note
+    references, whose styles are not flags, are left as they are)."""
+    return [(t, st if st == 'br' or st.startswith('R:') else ''.join(c for c in st if c not in drop))
+            for t, st in tokens]
+
+
 def merge(tokens):
     out = []
     for t, st in tokens:
@@ -289,6 +297,11 @@ NUM_RE = re.compile(r'^(\$\s?)?\(?\$?\s?[\d,]*\.?\d+\)?%?(\s?\*{1,3}|(\(\w\))+)?
 YEAR_RE = re.compile(r'^(19|20)\d\d\b')
 
 
+def is_unit(text):
+    """A unit caption: "(In $ Millions)", "(000's omitted)" (typed with either apostrophe)."""
+    return bool(UNIT_RE.fullmatch(text.strip().lower().replace("'", '').replace('\u2019', '')))
+
+
 def is_num(text):
     return bool(NUM_RE.match(text.strip().replace(' ', '')))
 
@@ -308,6 +321,7 @@ class Table:
         self.notes = []      # footnotes that belong to this table
         self.rules = {}      # row -> {column: 1 or 2}: single or double rule below the cell
         self.gaps = set()    # rows set off from the one above by extra space
+        self.head_rule = None   # header row the rule goes under, if not the last (typed tables)
 
     def mark_layout(self, spans, cols, rules):
         """From a PDF table's drawing: the rules below figures (a subtotal or
@@ -391,6 +405,8 @@ def build_columns(rows, gap):
 
     def home(seg):
         a, b, toks = seg
+        if 0 in texts and a <= texts[0] + 2 and not is_num(plain(toks)):
+            return ('t', 0)   # a label typed where the labels start, however far it runs across the figures
         for k, (c0, c1) in enumerate(numcols):
             if min(b, c1) - max(a, c0) > 0:
                 if k + 1 in texts and b > texts[k + 1] and not is_num(plain(toks)):
@@ -402,8 +418,10 @@ def build_columns(rows, gap):
     for r in rows:
         for seg in r:
             k = home(seg)
-            lo, hi = keys.get(k, (seg[0], seg[1]))
-            keys[k] = (min(lo, seg[0]), max(hi, seg[1]))
+            # (a label that runs across the figures does not widen the label column)
+            end = min(seg[1], numcols[0][0] - 1) if k == ('t', 0) and numcols else seg[1]
+            lo, hi = keys.get(k, (seg[0], end))
+            keys[k] = (min(lo, seg[0]), max(hi, end))
     order = sorted(keys, key=lambda k: (k[1], 0 if k[0] == 't' else 1))
     index = {k: i for i, k in enumerate(order)}
     out = []
@@ -438,14 +456,18 @@ def header_rows(fragments, colspans):
     top_line = min((f[2] for f in fragments), default=None)
     tops = sorted(set(f[2] for f in fragments))   # a top line set apart by extra space
     apart = len(tops) >= 3 and tops[1] - tops[0] > 1.2 * (tops[2] - tops[1])
+    stub_head = any(hits(f[0], f[1]) == [0] for f in fragments)
     groups = {}
     for x0, x1, top, toks in sorted(fragments, key=lambda f: (f[2], f[0])):
         hit = hits(x0, x1)
+        if len(hit) > 1 and hit[0] == 0 and stub_head and (x0 + x1) / 2 > colspans[0][1] \
+                and x0 > colspans[0][0] + 6 and sum(f[2] == top for f in fragments) > 1:
+            hit = hit[1:]   # a column heading centred over the figures only reaches into the stub (which has its own)
         lone = sum(f[2] == top for f in fragments) == 1
         if lone and top == top_line and hit == [0] and len(set(f[2] for f in fragments)) > 1:
             hit = list(range(n))   # a caption above the column headings
         elif per_line[top] == 1 and hit != [0] and (len(hit) > 1 or x0 < bounds[hit[0]][0] or x1 > bounds[hit[0]][1]
-                                                     or UNIT_RE.fullmatch(plain(toks).strip().lower())
+                                                     or is_unit(plain(toks))
                                                      or (apart and top == top_line)):
             # a heading alone over the figures that does not fit one column (or is
             # set apart above the other headings) spans
@@ -687,7 +709,7 @@ def pre_blocks(pre):
             if plain(tok).endswith(':'):
                 blocks.append({'t': 'p', 'cls': 'noindent', 'tok': tok})
             else:
-                blocks.append({'t': 'h2', 'tok': [(t, st.replace('b', '').replace('i', '')) for t, st in tok]})
+                blocks.append({'t': 'h2', 'tok': restyle(tok, 'bi')})
         elif blocks and blocks[-1]['t'] == 'li' and not pre_marker(chunk[0]) and \
                 min(map(lead_of, chunk)) >= blocks[-1]['hang']:
             # a further paragraph of a list item, typed at its hanging indent
@@ -1007,10 +1029,18 @@ def parse_html(raw):
                 blocks += typed
             notes += tnotes
             continue
-        for lines in unit_pieces(u['lines']):
+        for n, lines in enumerate(unit_pieces(u['lines'])):
             # <U> underlines a title or a phrase; it reads as italics
             tok = merge([(t, ''.join(sorted(set(st.replace('u', 'i'))))) for t, st in unit_tokens(lines)])
             text = plain(tok)
+            # a note or a list item split by a blank line goes on: it is one note,
+            # one item, not several with the same mark
+            if n and u.get('note'):
+                notes[-1]['tok'] = notes[-1]['tok'] + [('\n', 'br')] + tok
+                continue
+            if n and u['kind'] == 'li' and blocks and blocks[-1]['t'] == 'li':
+                blocks[-1]['paras'].append(tok)
+                continue
             first = ltext(next(ln for ln in lines if ln and ltext(ln).strip()))
             lead = len(first) - len(first.lstrip())
             bullet = re.match(r'o\s+', text) if 'b' in tok[0][1] else None
@@ -1029,7 +1059,7 @@ def parse_html(raw):
                 tok = [(t, st.replace('m', '')) for t, st in cut_prefix(tok, m.end())]
                 notes.append({'marker': m.group(1), 'tok': strip_tokens(tok), 'scope': None})
             elif text.isupper() and re.search(r'[A-Z]{3}', text) and len(text) <= 60 and not text.endswith('.'):
-                blocks.append({'t': 'h2', 'tok': [(t, st.replace('b', '')) for t, st in tok]})
+                blocks.append({'t': 'h2', 'tok': restyle(tok, 'b')})
             elif u['kind'] == 'li':
                 blocks.append({'t': 'li', 'marker': f'{u["item"]}.', 'paras': [tok]})
             elif u['item'] and blocks and blocks[-1]['t'] == 'li':   # commentary on a principle
@@ -1044,7 +1074,7 @@ def parse_html(raw):
                 if text.endswith(':'):
                     blocks.append({'t': 'p', 'cls': 'noindent', 'tok': tok})
                 else:
-                    blocks.append({'t': 'h2', 'tok': [(t, st.replace('b', '')) for t, st in tok]})
+                    blocks.append({'t': 'h2', 'tok': restyle(tok, 'b')})
             elif bullet or numbered:   # 1990 types its bullets as a bold "o"
                 tok = strip_tokens(cut_prefix(tok, (bullet or numbered).end()))
                 blocks.append({'t': 'li', 'marker': numbered.group(1) if numbered else BULLET, 'paras': [tok]})
@@ -1105,7 +1135,9 @@ def html_table(parts, state):
             c += w
     marker = re.compile(r'\(\d\)|\*{1,3}')
     figure = lambda x: x['text'] and is_num(x['text']) and not marker.fullmatch(x['text'])
-    figure_rows = sorted({x['r'] for x in grid if figure(x)})
+    # a row of years ("1986  1985") heads the columns; it is not a row of figures
+    years = lambda r: all(re.fullmatch(r'(19|20)\d\d(\(\d\))?\*?', x['text']) for x in grid if x['r'] == r and x['text'])
+    figure_rows = sorted({x['r'] for x in grid if figure(x) and not years(x['r'])})
     if len(figure_rows) < 2:
         return None
     top = figure_rows[0]
@@ -1295,9 +1327,10 @@ def pre_table(lines):
     # dot leaders, after a space or straight after the label ("1967.........."),
     # or spaced (". . . ."), with a dot typed before them ("Company. ......")
     # unless it ends an abbreviation ("Inc.", "Pfd.")
-    clean = [re.sub(r'(?<= )\.{2,}|\.{3,}|\.(?: \.){2,}|(?<=\w)\.(?= \.{2,})',
-                    lambda m: '.' if m.group() == '.' and re.search(r'\b[A-Za-z]{1,4}$', t[:m.start()])
-                    else ' ' * len(m.group()), t) for t in texts]
+    # or just two dots after the label, before the figures ("investees..   661")
+    clean = [re.sub(r'(?<= )\.{2,}|\.{3,}|\.(?: \.){2,}|(?<=\w)\.(?= \.{2,})|(?<=\w)\.\.(?=\s{2,}\S)',
+                    lambda m: '.' + ' ' * (len(m.group()) - 1) if m.group() in ('.', '..')
+                    and re.search(r'\b[A-Za-z]{1,4}$', t[:m.start()]) else ' ' * len(m.group()), t) for t in texts]
 
     def segments(k):
         segs = []
@@ -1321,7 +1354,11 @@ def pre_table(lines):
     # below it; a unit caption ("(000s omitted)") under the rule is part of it.
     top = next((k for k in range(len(lines)) if figures(k)), len(lines))
     first_data = max([k + 1 for k in range(top) if italic[k] or rule[k] or not texts[k].strip()
-                      or UNIT_RE.fullmatch(texts[k].strip().lower())], default=0)
+                      or is_unit(texts[k])], default=0)
+    if not first_data and top < len(lines):
+        # nothing is set off: the header is what stands above the first line with
+        # dot leaders or a figure in thousands
+        first_data = next((k for k in range(top + 1) if re.search(r'\.{3,}|\d,\d{3}', texts[k])), top)
 
     # Underlining is a rule: under a heading, it is the rule below the
     # headings; under a figure, the rule below that figure (a subtotal
@@ -1339,15 +1376,30 @@ def pre_table(lines):
     # far it runs ("No. of Shares" over right-aligned share counts)
     margin = min((s[0] for r in data for s in r), default=0)
     frags = [(a, a + 1 if a <= margin + 2 else b, k, toks) for a, b, k, toks in frags]
-    # a unit caption typed alone below the column headings ("(000s omitted)"
-    # under their rules) stays below them, in a row of its own
+    # Rules divide the headings into bands, each laid out on its own: what is
+    # typed under a rule (the lower half of a heading, "Berkshire Share" under
+    # "Net Earnings / After Tax"; a unit caption "(000s omitted)"; a column's
+    # formula "(1)+(2)-(3)") is not joined to what stands above it. A band typed
+    # on one line, or whose headings do not overlap, is a single row. A unit
+    # caption typed alone below the headings, without a rule, is a row of its own.
+    rule_lines = [r for r in range(first_data) if rule[r] and any(f[2] < r for f in frags)]
+    band = lambda f: sum(r < f[2] for r in rule_lines)
     last = max((f[2] for f in frags), default=0)
     units = [f for f in frags if f[2] == last and sum(g[2] == last for g in frags) == 1
-             and any(g[2] < last for g in frags) and UNIT_RE.fullmatch(plain(f[3]).strip().lower().replace("'", ''))]
+             and any(g[2] < last for g in frags) and is_unit(plain(f[3]))] if len({band(f) for f in frags}) == 1 else []
     t = assemble_table([[s[:3] for s in r] for r in data], [f for f in frags if f not in units],
                        gap=0, indent_unit=2, text_only=True)
     if units:
+        t.head_rule = len(t.header) - 1
         t.header += header_rows(units, t.extents)
+    elif len({band(f) for f in frags}) > 1:
+        t.header = []
+        for n in sorted({band(f) for f in frags}):
+            t.header += one_row(header_rows([f for f in frags if band(f) == n], t.extents), t.ncols)
+            if n < len(rule_lines):
+                t.head_rule = len(t.header) - 1   # the rule under the headings: the last one
+        if t.head_rule == len(t.header) - 1:
+            t.head_rule = None
     # A line of dashes (or of equals signs, often under a total) under figures
     # is a rule below them: a subtotal or total follows.
     row_of = {rows[i]: r for r, src in enumerate(t.lines) for i in src}
@@ -1357,7 +1409,7 @@ def pre_table(lines):
             if min(b, c1) - max(a, c0) > 0.5 * min(b - a, c1 - c0):
                 t.rules.setdefault(r, {})[c] = max(kind, t.rules.get(r, {}).get(c, 0))
     for k in range(first_data, len(lines)):
-        above = [j for j in rows if j < k]
+        above = [j for j in rows if j < k and j in row_of]   # rows with cells (not a line of leaders only)
         if rule[k] and above:
             for m in re.finditer(r'[-=]+', texts[k]):
                 ruled(row_of[above[-1]], m.start(), m.end(), 2 if '=' in m.group() else 1)
@@ -1389,6 +1441,19 @@ def pre_table(lines):
     t.raw = ('text', [[(ch, st.replace('u', 'i')) for ch, st in l[lead:]] for l in keep])
     t.typed = True   # see table_html and plain_text
     return t
+
+
+def one_row(rows, n):
+    """Header rows whose headings do not overlap, as a single row: they were
+    typed on one line."""
+    cells = sorted((c0, c1, toks) for row in rows for toks, c0, c1 in row if plain(toks).strip())
+    if any(a[1] >= b[0] for a, b in zip(cells, cells[1:])):
+        return rows
+    row, c = [], 0
+    for c0, c1, toks in cells:
+        row += [([], k, k) for k in range(c, c0)] + [(toks, c0, c1)]
+        c = c1 + 1
+    return [row + [([], k, k) for k in range(c, n)]]
 
 
 def stacked(frags, rules=()):
@@ -1517,9 +1582,10 @@ ABBREV_RE = re.compile(r'\b(Inc|Co|Corp|Cos|Ltd|Bros|Mfg|Jr|Sr)$')
 
 # Characters that come through as the wrong code point, by font. Text in the
 # Symbol font is read by its byte (0xBE, the horizontal line these letters use
-# as a dash, reads as '¾') or as a private-use character; IIISpecialChar draws
+# as a dash, reads as '¾') or as a private-use character, and its asterisk
+# operator '∗' (2001-2) stands for an asterisk; IIISpecialChar draws
 # its '‹' and 'Š' as bullets; a TimesNewRoman subset in 2001-2 has its own dashes.
-GLYPHS = {'Symbol': {'¾': '—', '\uf8e7': '—', '⎯': '—', '·': BULLET, 'â': '®', 'ã': '©', 'ä': '™'},
+GLYPHS = {'Symbol': {'∗': '*', '¾': '—', '\uf8e7': '—', '⎯': '—', '·': BULLET, 'â': '®', 'ã': '©', 'ä': '™'},
           'IIISpecialChar': {'‹': BULLET, 'Š': BULLET},
           'TimesNewRoman': {'\ue83a': '–', '―': '—'}}
 MARK_WIDTHS = {'®': 0.79, '©': 0.79, '™': 0.89}   # in ems, as the Symbol font sets them
@@ -1684,7 +1750,7 @@ def starts_item(chunk, k, R=None):
     (R): that is a running paragraph whose line happens to start with '(2)'."""
     ws = chunk[k]['words']
     if ws[0]['text'] == BULLET:
-        return True
+        return len(ws) > 1   # (a bullet alone on its line is left as it stands)
     if len(ws) < 2 or not LISTMARK_RE.match(ws[0]['text']):
         return False
     if R and k > 0 and abs(chunk[k - 1]['x0'] - chunk[k]['x0']) < 2 and chunk[k - 1]['x1'] >= R - 3:
@@ -1840,6 +1906,8 @@ def text_grid(lines):
     segs = [pdf_segments(l) for l in lines]
     if len(segs) < 3 or len(segs[0]) < 2 or any(len(s) != len(segs[0]) for s in segs):
         return False
+    if all(re.fullmatch(BULLET + r'|' + LISTMARK_RE.pattern, plain(s[0][2]).strip()) for s in segs):
+        return False   # a tight list of one-line items, bullet or number set apart from the text
     return all(min(max(s[j][e] for s in segs) - min(s[j][e] for s in segs) for e in (0, 1)) <= 6
                for j in range(len(segs[0])))
 
@@ -1883,6 +1951,9 @@ def join_split_tables(blocks, notes):
                         t1.gaps |= {r + off for r in t2.gaps}
                         t1.rows += t2.rows
                         t1.indents += t2.indents
+                        t1.numeric = [a or b for a, b in zip(t1.numeric, t2.numeric)]
+                        if t1.wide:   # now an image: drawn from both parts, not cropped from the first page
+                            t1.raw = ('text', typeset(t1))
                         blocks[k + 1]['pages'] |= nb['pages']
                         # the repeated title and headings, for the completeness check
                         blocks[k + 1]['dropped'] = blocks[k + 1].get('dropped', '') + ' ' + plain(h['tok']) + \
@@ -1930,12 +2001,21 @@ def crop_box(tlines, page, rules, height):
 
 
 def note_items(lines, scope, R):
-    left, right = [], []
+    left, right, cx = [], [], None
     for l in lines:   # numbered notes set in two columns: the left column first
         ws = l['words']
         k = next((k for k in range(1, len(ws)) if NUMNOTE_RE.fullmatch(ws[k]['text'])
                   and ws[k]['x0'] - ws[k - 1]['x1'] > 9), None)
-        if k and NUMNOTE_RE.fullmatch(ws[0]['text']):
+        if not (k and NUMNOTE_RE.fullmatch(ws[0]['text'])):
+            k = None
+            if cx is not None:   # a note's next line, in one column or both
+                k = next((k for k in range(len(ws)) if ws[k]['x0'] >= cx - 3
+                          and (k == 0 or ws[k]['x0'] - ws[k - 1]['x1'] > 9)), None)
+        if k == 0:
+            right.append(l)
+            continue
+        if k:
+            cx = ws[k]['x0'] if cx is None else cx
             right.append(dict(l, words=ws[k:], x0=ws[k]['x0']))
             l = dict(l, words=ws[:k], x1=ws[k - 1]['x1'])
         left.append(l)
@@ -2149,7 +2229,8 @@ def parse_pdf(path):
                     # ...also after a centred line or a '* * *' inside the item, when the
                     # text then resumes at the item's (indented) margin
                     k = len(blocks)
-                    while k > 1 and (blocks[k - 1]['t'] == 'sep' or blocks[k - 1].get('cls') == 'center'):
+                    while k > 1 and (blocks[k - 1]['t'] == 'sep' or
+                                     blocks[k - 1]['t'] == 'p' and blocks[k - 1].get('cls') == 'center'):
                         k -= 1
                     if (b['t'] == 'p' and k < len(blocks) and blocks[k - 1]['t'] == 'li'
                             and blocks[k - 1]['indent'] > L + 12 and x0 >= blocks[k - 1]['indent'] - 4):
@@ -2232,7 +2313,7 @@ def parse_pdf(path):
             else:
                 b['tok'] = join_lines([words_tokens(l['words']) for l in b.pop('lines')])
             if b['t'] == 'h2':
-                b['tok'] = [(t, st.replace('b', '')) for t, st in b['tok']]
+                b['tok'] = restyle(b['tok'], 'b')
         elif b['t'] == 'li':
             b['paras'] = [join_lines([words_tokens(l['words']) for l in ls]) for ls in b['paras']]
     return join_split_tables(blocks, notes), notes
@@ -2511,9 +2592,8 @@ def table_html(t):
             for c in range(t.ncols) if getattr(t, 'typed', False) and t.numeric[c]}
     out = ['<table class="data">']
     # the rule goes under the column headings, so above a unit caption typed below them
-    ruled = len(t.header) - 1
-    if ruled and all(UNIT_RE.fullmatch(plain(x).strip().lower().replace("'", '')) for x, _, _ in t.header[-1]
-                     if plain(x).strip()):
+    ruled = len(t.header) - 1 if t.head_rule is None else t.head_rule
+    if t.head_rule is None and ruled and all(is_unit(plain(x)) for x, _, _ in t.header[-1] if plain(x).strip()):
         ruled -= 1
     if t.header:
         out.append('<thead>')
@@ -2551,6 +2631,19 @@ def table_html(t):
     return '\n'.join(out)
 
 
+SMALL_WORDS = {'a', 'an', 'and', 'as', 'at', 'but', 'by', 'for', 'from', 'in', 'into', 'of', 'on', 'or',
+               'the', 'to', 'vs', 'with'}
+
+
+def title_case(text):
+    """An all-capitals heading in title case, for the contents: "THE MANAGING OF
+    BERKSHIRE" -> "The Managing of Berkshire" (str.title() would give "Of")."""
+    def word(m):
+        w = m.group().lower()
+        return w if m.start() and w in SMALL_WORDS else w[:1].upper() + w[1:]
+    return re.sub(r"[A-Za-z][A-Za-z'\u2019]*", word, text)
+
+
 def chapter_html(ch, images):
     """Render one chapter; wide tables are added to `images` as PNGs."""
     slug, parts, sub = ch['slug'], [f'<section epub:type="chapter" id="c-{ch["slug"]}">',
@@ -2573,7 +2666,7 @@ def chapter_html(ch, images):
             listed = any(re.search(p, text) for p in SUBTOC.get(slug, []))
             h = f'h{b.get("level", 2)}'   # h3: a sub-heading, not in the contents
             if listed or TOC_SECTIONS and h == 'h2':
-                sub.append((hid, b.get('toc') or (text.title() if text.isupper() else text)))
+                sub.append((hid, b.get('toc') or (title_case(text) if text.isupper() else text)))
             if listed and slug in ESSAYS:
                 cls = 'essay'
             cls = f' class="{cls}"' if cls else ''
@@ -2739,11 +2832,39 @@ def source_text(path):
     return '\n'.join(pages)
 
 
+def code_fingerprint(*funcs):
+    """A hash of these functions and of everything in this script they use, in
+    turn: the functions they call and the constants they read (WORD_GAP, the
+    GLYPHS font maps, the C1 table, ...), so a change to any of them shows."""
+    parts, seen, todo = [], set(), list(funcs)
+    while todo:
+        f = todo.pop()
+        if f.__name__ in seen:
+            continue
+        seen.add(f.__name__)
+        parts.append(inspect.getsource(f))
+        codes = [f.__code__] if inspect.isfunction(f) else []
+        while codes:   # the function's code and the code nested in it (lambdas, generators)
+            code = codes.pop()
+            codes += [c for c in code.co_consts if inspect.iscode(c)]
+            for name in code.co_names:
+                v = globals().get(name)
+                if name in seen or v is None or inspect.ismodule(v):
+                    continue
+                if inspect.isfunction(v) or inspect.isclass(v):
+                    if v.__module__ == __name__:   # not imported ones
+                        todo.append(v)
+                    continue
+                seen.add(name)
+                parts.append(f'{name} = {sorted(v)!r}' if isinstance(v, (set, frozenset)) else f'{name} = {v!r}')
+    return hashlib.sha1('\n'.join(sorted(parts)).encode()).hexdigest()[:10]
+
+
 def cached_source_text(path):
     """source_text(path), kept next to the download: reading fifty sources takes
-    a minute. The file name carries a fingerprint of source_text itself, so a
-    change to that function (or to decode) is not masked by an old result."""
-    stamp = hashlib.sha1((inspect.getsource(source_text) + inspect.getsource(decode) + inspect.getsource(pdf_glyphs)).encode()).hexdigest()[:10]
+    a minute. The file name carries a fingerprint of source_text and of all it
+    depends on, so a change to any of that is not masked by an old result."""
+    stamp = code_fingerprint(source_text)
     txt = f'{path}.{stamp}.txt'
     if os.path.exists(txt) and os.path.getmtime(txt) >= os.path.getmtime(path):
         with open(txt, encoding='utf-8') as f:
@@ -2790,26 +2911,41 @@ def check(chapters, docs, sources, paths):
         ops = difflib.SequenceMatcher(None, src, out, autojunk=False).get_opcodes()
         o_join = ' ' + ' '.join(out) + ' '
         added = [(j, out[j]) for op, i1, i2, j1, j2 in ops if op in ('insert', 'replace') for j in range(j1, j2)]
-        # words left out on purpose (the title and headings repeated over a table's second page)
-        dropped = Counter(tokens_of(' '.join(b.get('dropped', '') for b in ch['blocks'])))
-        missing, moved = [], 0
+        runs = []   # (source words not in the chapter at that point, where the chapter is)
         for op, i1, i2, j1, j2 in ops:
             run = src[i1:i2]
             if op == 'equal' or not run or ''.join(run) == ''.join(out[j1:j2]):
                 continue                       # identical, or the same letters split differently
             if set(run) == {'o'}:
                 continue                       # a list bullet typed as the letter o; the chapter has a real bullet
-            left = dropped.copy()
-            while run and left[run[-1]] > 0:   # a run that ends in words left out on purpose
-                left[run[-1]] -= 1
+            runs.append((run, j1))
+
+        def lost(run, j1):   # not elsewhere in the chapter (footnotes, stacked table headings)
+            return ' ' + ' '.join(run) + ' ' not in o_join and \
+                Counter(run) - Counter(w for j, w in added if abs(j - j1) < 150)
+        # Words left out on purpose (the title and headings repeated over a table's
+        # second page) excuse the end of a run that would otherwise be missing, each
+        # word once in the whole chapter, and first the run they account for best.
+        dropped = Counter(tokens_of(' '.join(b.get('dropped', '') for b in ch['blocks'])))
+
+        def tail(run):
+            left, n = dropped.copy(), 0
+            while n < len(run) and left[run[-1 - n]] > 0:
+                left[run[-1 - n]] -= 1
+                n += 1
+            return n
+        for k in sorted((k for k, r in enumerate(runs) if lost(*r)), key=lambda k: -tail(runs[k][0])):
+            run, j1 = runs[k]
+            while run and dropped[run[-1]] > 0:
+                dropped[run[-1]] -= 1
                 run = run[:-1]
-            if not run:
-                continue
-            if ' ' + ' '.join(run) + ' ' not in o_join and \
-                    Counter(run) - Counter(w for j, w in added if abs(j - j1) < 150):
+            runs[k] = (run, j1)
+        missing, moved = [], 0
+        for run, j1 in runs:
+            if run and lost(run, j1):
                 missing.append(f'({len(run)} words) ' + ' '.join(run) if len(run) > 20 else ' '.join(run))
             else:
-                moved += len(run)              # footnotes, stacked table headings
+                moved += len(run)
         photos, shown = source_photos(paths[ch['slug']]), doc.count('<div class="photo">')
         if shown < photos:
             missing.append(f'{photos - shown} of {photos} photograph(s)')
@@ -2839,6 +2975,8 @@ def main():
     only = set(args.only.split(',')) if args.only else None
     if only and only - {c[0] for c in CHAPTERS}:
         sys.exit(f'ERROR: --only: no such chapter(s) in this edition: {", ".join(sorted(only - {c[0] for c in CHAPTERS}))}')
+    if only:   # a different book from the full one, with an identifier of its own
+        TITLE += ' (partial: ' + ', '.join(c[0] for c in CHAPTERS if c[0] in only) + ')'
     if not args.out:
         args.out = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'output',
                                 'partial.epub' if only else edition['out'])
@@ -2862,7 +3000,7 @@ def main():
             blocks, notes = parse_html(raw)
         if slug in LETTER_STARTS:
             b = next(b for b in blocks if b['t'] == 'p' and LETTERHEAD_RE.match(plain(b['tok']).strip()))
-            b.update(t='h2', cls='essay', toc=LETTER_STARTS[slug], tok=[(t, st.replace('b', '')) for t, st in b['tok']])
+            b.update(t='h2', cls='essay', toc=LETTER_STARTS[slug], tok=restyle(b['tok'], 'b'))
         link_notes(slug, blocks, notes)
         chapters.append({'slug': slug, 'title': title, 'blocks': blocks, 'notes': notes})
     docs, images = write_epub(chapters, args.out)
