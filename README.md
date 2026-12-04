@@ -16,6 +16,28 @@ headings, so a letter reads the same in either book.
 This repository does not contain the books. The script downloads the text from
 Berkshire's website when you run it and builds the EPUB on your computer.
 
+## The easy way: ask Claude
+
+If you use [Claude Code](https://claude.com/claude-code), in the desktop app
+or the terminal, give it this prompt:
+
+```text
+Build the two Buffett EPUBs from https://github.com/almo2988/Buffett-EPUB:
+clone it, install its requirements in a Python virtual environment, run
+`python3 build_epub.py` and `python3 build_epub.py --edition complete`, and
+give me both EPUB files from its output folder. Tell me if the build reports
+any missing text.
+```
+
+The full book takes about five minutes the first time, most of it spent
+downloading the letters.
+
+The same prompt can also work in a regular Claude chat, but only if Claude can
+run code there and reach the internet. That means turning on file creation
+(Settings > Capabilities) and allowing network access to `github.com` and
+`www.berkshirehathaway.com`, which isn't allowed by default. This hasn't been
+tested in a chat.
+
 ## What's in Buffett Essentials
 
 - [The Berkshire Hathaway Owner's Manual](https://www.berkshirehathaway.com/ownman.pdf) (current edition)
