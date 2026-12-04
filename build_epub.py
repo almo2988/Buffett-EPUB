@@ -7,7 +7,7 @@ Adjustments" section and passages later cut) and the 1987, 1989, 2006, 2008
 and 2014 shareholder letters from berkshirehathaway.com, turns them into
 clean chapters and packages them as EPUB 3 (with an NCX for older readers).
 
-    pip install requests brotli pdfplumber pillow
+    pip install -r requirements.txt
     python3 build_epub.py [--edition essentials|complete] [--cache DIR] [--out PATH]
 
 --edition complete builds "Buffett Complete: Shareholder Letters" instead:

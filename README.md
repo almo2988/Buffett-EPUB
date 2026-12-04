@@ -70,7 +70,7 @@ its source and reports anything missing.
 Requires Python 3 (tested with 3.13).
 
 ```sh
-pip install requests brotli pdfplumber pillow
+pip install -r requirements.txt
 python3 build_epub.py                      # Buffett Essentials
 python3 build_epub.py --edition complete   # Buffett Complete (about four minutes)
 ```
