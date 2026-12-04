@@ -2466,6 +2466,7 @@ def text_fonts(chars):
     opts.layout_features = TEXT_FONT_FEATURES
     opts.name_IDs = [0, 1, 2, 3, 4, 5, 6, 13, 14]   # the names, the copyright and the licence
     opts.notdef_outline = True
+    opts.hinting = False   # no use on an e-reader's screen, and a third of the size
     opts.drop_tables += ['Silt']   # SIL's own table, of no use to a renderer
     fonts = {}
     for name in TEXT_FONTS:
@@ -2638,7 +2639,7 @@ CSS = """
 @font-face { font-family: "Charis"; font-weight: bold; font-style: normal; src: url(fonts/Charis-Bold.ttf); }
 @font-face { font-family: "Charis"; font-weight: normal; font-style: italic; src: url(fonts/Charis-Italic.ttf); }
 @font-face { font-family: "Charis"; font-weight: bold; font-style: italic; src: url(fonts/Charis-BoldItalic.ttf); }
-body { margin: 0; padding: 0; font-family: "Charis", serif; line-height: 1.4; }
+body { margin: 0; padding: 0; font-family: "Charis", serif; }
 h1 { font-size: 1.5em; text-align: center; margin: 1.5em 0 1.2em 0; page-break-before: always; }
 h2 { font-size: 1.12em; margin: 1.4em 0 0.6em 0; page-break-after: avoid; }
 h2.center, h2.essay { text-align: center; }
