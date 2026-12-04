@@ -1,13 +1,17 @@
 # Buffett Essentials EPUB
 
-A Python script that builds **Buffett Essentials: Selected Letters**, an EPUB
-for Kindle and other e-readers, from the documents Berkshire Hathaway publishes
-on [berkshirehathaway.com](https://www.berkshirehathaway.com/).
+A Python script that builds Warren Buffett's shareholder letters as an EPUB for
+Kindle and other e-readers, from the documents Berkshire Hathaway publishes on
+[berkshirehathaway.com](https://www.berkshirehathaway.com/). It builds either
+of two books:
 
-This repository does not contain the book. The script downloads the text from
+- **Buffett Essentials: Selected Letters**, the Owner's Manual and five letters
+- **Buffett Complete: Shareholder Letters 1977–2025**, every letter on the site
+
+This repository does not contain the books. The script downloads the text from
 Berkshire's website when you run it and builds the EPUB on your computer.
 
-## What's in the book
+## What's in Buffett Essentials
 
 - [The Berkshire Hathaway Owner's Manual](https://www.berkshirehathaway.com/ownman.pdf) (current edition)
 - [The Owner's Manual, January 1999 edition](https://www.berkshirehathaway.com/owners.html), which still has the Introduction and the "Purchase-Accounting Adjustments" section
@@ -17,6 +21,18 @@ Berkshire's website when you run it and builds the EPUB on your computer.
   [2006](https://www.berkshirehathaway.com/letters/2006ltr.pdf),
   [2008](https://www.berkshirehathaway.com/letters/2008ltr.pdf) and
   [2014](https://www.berkshirehathaway.com/letters/2014ltr.pdf)
+
+## What's in Buffett Complete
+
+- Every letter listed on Berkshire's [shareholder letters page](https://www.berkshirehathaway.com/letters/letters.html),
+  from 1977 to 2025. The 2025 letter is the first by Greg Abel. Letters from
+  before 1977 are not on the site, so they are not in the book.
+- The three editions of the Owner's Manual, as an appendix.
+
+The book opens with a one-page list of the letters by decade, and the
+e-reader's table of contents lists the sections of each letter.
+
+## How the text is treated
 
 Tables are kept as tables (or as images when too wide for an e-reader screen),
 footnotes are linked, and the table of contents has entries for the main
@@ -29,13 +45,22 @@ Requires Python 3 (tested with 3.13).
 
 ```sh
 pip install requests brotli pdfplumber pillow
-python3 build_epub.py
+python3 build_epub.py                      # Buffett Essentials
+python3 build_epub.py --edition complete   # Buffett Complete (about four minutes)
 ```
 
-The book is written to `output/Buffett_Essentials.epub` next to the script. Options:
+The book is written to `output/Buffett_Essentials.epub` or
+`output/Buffett_Complete.epub` next to the script. Options:
 
+- `--edition essentials|complete`: which book to build (default: essentials)
 - `--out PATH`: write the EPUB somewhere else
 - `--cache DIR`: where the downloaded sources are kept (default `~/.cache/buffett-epub`)
+
+Two more options are for working on the converter itself: `--only 1983,1986`
+builds just those chapters, and `--dump DIR` also writes each chapter as an
+XHTML file, so that the output before and after a change can be compared with
+`diff`. A build with `--only` still downloads and reads every source of the
+edition the first time; after that it takes seconds.
 
 To read it on a Kindle, use [Send to Kindle](https://www.amazon.com/sendtokindle),
 which accepts EPUB files.
