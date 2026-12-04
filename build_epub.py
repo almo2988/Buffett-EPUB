@@ -15,7 +15,8 @@ with fixed page numbers: pages of about 1,280 characters, as in a printed book.
 every shareholder letter on the site (1977 onwards), with the three editions
 of the Owner's Manual as an appendix.
 
-The site serves its HTML pages Brotli-compressed, hence `brotli`.
+The site serves its HTML pages Brotli-compressed, hence `brotli`. The text is
+set in Charis (fonts/), cut down with `fonttools` to the characters the book uses.
 Downloads are cached in --cache (default ~/.cache/buffett-epub), never in
 the repository. After packaging, every chapter is compared word by word with
 its source and anything missing is reported.
@@ -41,6 +42,8 @@ import pdfplumber
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 import requests
+from fontTools import subset
+from fontTools.ttLib import TTFont
 from PIL import Image, ImageDraw, ImageFont
 
 TITLE = 'Buffett Essentials: Selected Letters'
@@ -128,6 +131,14 @@ LINE_CHARS = 64
 
 FONT_DIRS = ['/usr/share/fonts', '/usr/local/share/fonts', '/Library/Fonts',
              '/System/Library/Fonts', 'C:/Windows/Fonts', os.path.expanduser('~/.fonts')]
+# The text face embedded in the book: Charis 7.000, by SIL, under the SIL Open
+# Font License (fonts/OFL.txt). Each style is cut down to the characters the
+# book uses when the book is built; the OFL allows a subset embedded in a document
+# to keep its name.
+TEXT_FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fonts')
+TEXT_FONTS = ['Charis-Regular.ttf', 'Charis-Bold.ttf', 'Charis-Italic.ttf', 'Charis-BoldItalic.ttf']
+TEXT_FONT_FEATURES = ['kern', 'liga', 'mark', 'mkmk', 'ccmp']   # not the oldstyle figures and the like
+READER_CHARS = ' \u00a0-\u2010'   # what an e-reader may add: spaces and the hyphen of a word it breaks
 
 
 # --------------------------------------------------------------------------
@@ -2440,6 +2451,42 @@ def font(names, size):
     return ImageFont.truetype(path, size) if path else ImageFont.load_default(size=size)
 
 
+def book_chars(docs):
+    """Every character the reader sees in these XHTML documents, and those an
+    e-reader may add."""
+    chars = set(READER_CHARS)
+    for doc in docs:
+        chars.update(html.unescape(re.sub(r'<[^>]*>', '', doc)))
+    return ''.join(sorted(c for c in chars if c >= ' '))
+
+
+def text_fonts(chars):
+    """The four styles of the text face, cut down to these characters: {file name: TTF bytes}."""
+    opts = subset.Options()
+    opts.layout_features = TEXT_FONT_FEATURES
+    opts.name_IDs = [0, 1, 2, 3, 4, 5, 6, 13, 14]   # the names, the copyright and the licence
+    opts.notdef_outline = True
+    opts.hinting = False   # no use on an e-reader's screen, and a third of the size
+    opts.drop_tables += ['Silt']   # SIL's own table, of no use to a renderer
+    fonts = {}
+    for name in TEXT_FONTS:
+        path = os.path.join(TEXT_FONT_DIR, name)
+        if not os.path.exists(path):
+            sys.exit(f'ERROR: {path} is missing: the fonts come with the repository (fonts/)')
+        face = TTFont(path, recalcTimestamp=False)
+        if not fonts:
+            missing = [c for c in chars if ord(c) not in face.getBestCmap()]
+            if missing:
+                print(f'  warning: the text face has no {" ".join(missing)!r}; readers will show a fallback font')
+        subsetter = subset.Subsetter(opts)
+        subsetter.populate(text=chars)
+        subsetter.subset(face)
+        buf = io.BytesIO()
+        face.save(buf)
+        fonts[name] = buf.getvalue()
+    return fonts
+
+
 def png_bytes(img):
     buf = io.BytesIO()
     img.save(buf, 'PNG', optimize=True)
@@ -2588,7 +2635,11 @@ class Pager:
 # --------------------------------------------------------------------------
 
 CSS = """
-body { margin: 0; padding: 0; }
+@font-face { font-family: "Charis"; font-weight: normal; font-style: normal; src: url(fonts/Charis-Regular.ttf); }
+@font-face { font-family: "Charis"; font-weight: bold; font-style: normal; src: url(fonts/Charis-Bold.ttf); }
+@font-face { font-family: "Charis"; font-weight: normal; font-style: italic; src: url(fonts/Charis-Italic.ttf); }
+@font-face { font-family: "Charis"; font-weight: bold; font-style: italic; src: url(fonts/Charis-BoldItalic.ttf); }
+body { margin: 0; padding: 0; font-family: "Charis", serif; }
 h1 { font-size: 1.5em; text-align: center; margin: 1.5em 0 1.2em 0; page-break-before: always; }
 h2 { font-size: 1.12em; margin: 1.4em 0 0.6em 0; page-break-after: avoid; }
 h2.center, h2.essay { text-align: center; }
@@ -2884,6 +2935,7 @@ def write_epub(chapters, out_path):
                      f'<text>{n}</text></navLabel><content src="{src}"/></pageTarget>' for src, n in pages) +
            '\n</pageList>\n</ncx>\n')
     cover = xhtml('Cover', f'<div class="cover"><img src="images/cover.png" alt="{esc(TITLE)} by {esc(AUTHOR)}"/></div>')
+    fonts = text_fonts(book_chars([nav, contents or '', cover] + [body for _, body in docs]))
 
     manifest = ['<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>',
                 '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>',
@@ -2894,6 +2946,8 @@ def write_epub(chapters, out_path):
                  for i, (href, _) in enumerate(docs, 1)]
     manifest += [f'<item id="img{i}" href="images/{name}" media-type="image/'
                  f'{"jpeg" if name.endswith(".jpg") else "png"}"/>' for i, name in enumerate(images, 1)]
+    manifest += [f'<item id="font{i}" href="fonts/{name}" media-type="font/ttf"/>' for i, name in enumerate(fonts, 1)]
+    manifest.append('<item id="font-licence" href="fonts/OFL.txt" media-type="text/plain"/>')
     spine = ['<itemref idref="cover" linear="yes"/>', '<itemref idref="nav"/>']
     if contents:
         manifest.append('<item id="contents" href="contents.xhtml" media-type="application/xhtml+xml"/>')
@@ -2931,6 +2985,9 @@ def write_epub(chapters, out_path):
             files.append(('OEBPS/contents.xhtml', contents))
         files += [('OEBPS/' + href, body) for href, body in docs]
         files += [('OEBPS/images/' + name, data) for name, data in images.items()]
+        files += [('OEBPS/fonts/' + name, data) for name, data in fonts.items()]
+        with open(os.path.join(TEXT_FONT_DIR, 'OFL.txt'), 'rb') as f:
+            files.append(('OEBPS/fonts/OFL.txt', f.read()))
         for name, data in files:
             z.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
     return docs, images, counts

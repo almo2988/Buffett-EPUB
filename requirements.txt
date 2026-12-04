@@ -1,6 +1,7 @@
 # Minimum versions, not pins: newer releases are fine.
 requests
 brotli               # the site serves its pages Brotli-compressed
+fonttools            # cuts the embedded Charis font down to the book's characters
 pdfplumber>=0.10.4   # extract_words(x_tolerance_ratio=...)
 pypdfium2>=5.0       # PdfImage.get_bounds() (photographs, table images)
 pillow>=10.1         # ImageFont.load_default(size=...)

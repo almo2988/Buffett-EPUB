@@ -67,6 +67,15 @@ footnotes are linked, and the table of contents has entries for the main
 sections. After building, the script compares every chapter word by word with
 its source and reports anything missing.
 
+## Typeface
+
+The text is set in [Charis](https://software.sil.org/charis/) 7.000 by SIL,
+embedded in the book in regular, bold, italic and bold italic, so the letters
+look the same on every e-reader. Each style is cut down when the book is built
+to the characters the book uses (about 40 KB a style instead of 900 KB). On a
+Kindle and some other readers, choose the "Publisher font" to see it; otherwise
+the reader shows the book in its own font.
+
 ## Page numbers
 
 Both books have fixed page numbers, like a printed edition's: each page holds
@@ -120,3 +129,8 @@ Berkshire Hathaway Inc.
 
 The code in this repository (`build_epub.py`) is released under the
 [MIT License](LICENSE).
+
+The Charis fonts in `fonts/` are copyright SIL Global and licensed under the
+[SIL Open Font License 1.1](fonts/OFL.txt), which allows them to be embedded,
+in full or as a subset, in a document such as these books. The licence goes into
+each EPUB with the fonts.
