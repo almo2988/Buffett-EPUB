@@ -67,6 +67,17 @@ footnotes are linked, and the table of contents has entries for the main
 sections. After building, the script compares every chapter word by word with
 its source and reports anything missing.
 
+## Page numbers
+
+Both books have fixed page numbers, like a printed edition's: each page holds
+about 1,280 characters of text (some 220 words), and every chapter starts on a
+new page. Buffett Essentials has about 490 pages, Buffett Complete about 2,950.
+A page-break marker goes where each page begins, and the book carries a page
+list (in both the EPUB 3 navigation and the NCX), so an e-reader that supports
+page lists can show "Page 57 of 487", the same on every screen and at every
+font size. Readers that don't support them show their own pages or locations
+instead.
+
 ## Build it
 
 Requires Python 3 (tested with 3.13).
@@ -88,7 +99,10 @@ Two more options are for working on the converter itself: `--only 1983,1986`
 builds just those chapters, and `--dump DIR` also writes each chapter as an
 XHTML file, so that the output before and after a change can be compared with
 `diff`. A build with `--only` still downloads and reads every source of the
-edition the first time; after that it takes seconds.
+edition the first time; after that it takes seconds. Its chapters are the same,
+byte for byte, as in the full book, page numbers included: it counts the pages
+of the chapters it leaves out before them, once, and keeps the counts in the
+cache.
 
 To read it on a Kindle, use [Send to Kindle](https://www.amazon.com/sendtokindle),
 which accepts EPUB files.
