@@ -5,7 +5,8 @@
 original June 1996 editions, which still have the "Purchase-Accounting
 Adjustments" section and passages later cut) and the 1987, 1989, 2006, 2008
 and 2014 shareholder letters from berkshirehathaway.com, turns them into
-clean chapters and packages them as EPUB 3 (with an NCX for older readers).
+clean chapters and packages them as EPUB 3 (with an NCX for older readers),
+with fixed page numbers: pages of about 1,280 characters, as in a printed book.
 
     pip install -r requirements.txt
     python3 build_epub.py [--edition essentials|complete] [--cache DIR] [--out PATH]
@@ -26,6 +27,7 @@ import hashlib
 import html
 import inspect
 import io
+import math
 import os
 import re
 import sys
@@ -117,6 +119,12 @@ PHOTOS = {('2010', 1): 'Facsimile of a typewritten letter from Ernest Buffett to
 MAX_TABLE_CHARS = 50   # wider tables (in characters) become images
 MAX_IMAGE_ROWS = 25    # ...unless they are this tall; then an image would be unreadable
 CONDENSE = 0.85        # table images are narrowed to this share of their width (larger type on screen)
+# Page numbers: the book is laid out on the pages of an imaginary printed
+# edition, each holding about PAGE_CHARS characters of running text. What is
+# not running text (headings, table rows, pictures) takes the room of lines of
+# LINE_CHARS characters. Every chapter, and every essay in one, starts a page.
+PAGE_CHARS = 1280
+LINE_CHARS = 64
 
 FONT_DIRS = ['/usr/share/fonts', '/usr/local/share/fonts', '/Library/Fonts',
              '/System/Library/Fonts', 'C:/Windows/Fonts', os.path.expanduser('~/.fonts')]
@@ -210,23 +218,36 @@ def space_style(a, b):
     return ''.join(f for f in 'bim' if f in a and f in b)
 
 
-def to_html(tokens):
-    parts = []
-    for t, st in merge(tokens):
-        if st.startswith('R:'):
-            _, fid, n, *raised = st.split(':')
-            mark = f'<sup>{esc(t)}</sup>' if raised else esc(t)
-            parts.append(f'<a class="nref" epub:type="noteref" id="r-{fid}-{n}" href="#{fid}">{mark}</a>')
-            continue
+def styled_html(t, st, marks=()):
+    """One token as XHTML, with marks: (offset, html) to put in its text
+    (for a note reference or a line break, before it)."""
+    if st.startswith('R:') or st == 'br':
+        lead = ''.join(h for _, h in marks)
         if st == 'br':
-            parts.append('<br/>')
-            continue
-        h = esc(t)
-        for flag, tag in (('S', 'sup'), ('s', 'sub'), ('m', 'small'), ('i', 'i'), ('b', 'b')):
-            if flag in st:
-                h = f'<{tag}>{h}</{tag}>'
-        parts.append(h)
-    return ''.join(parts)
+            return lead + '<br/>'
+        _, fid, n, *raised = st.split(':')
+        mark = f'<sup>{esc(t)}</sup>' if raised else esc(t)
+        return lead + f'<a class="nref" epub:type="noteref" id="r-{fid}-{n}" href="#{fid}">{mark}</a>'
+    h, cut = '', 0
+    for k, mark in marks:
+        h, cut = h + esc(t[cut:k]) + mark, k
+    h += esc(t[cut:])
+    for flag, tag in (('S', 'sup'), ('s', 'sub'), ('m', 'small'), ('i', 'i'), ('b', 'b')):
+        if flag in st:
+            h = f'<{tag}>{h}</{tag}>'
+    return h
+
+
+def to_html(tokens, marks=()):
+    """marks: (offset, html) pairs, html to put at that character of
+    plain(tokens): the page-break markers."""
+    marks = sorted(marks, key=lambda m: m[0])
+    parts, pos = [], 0
+    for t, st in merge(tokens):
+        mine = [(k - pos, h) for k, h in marks if pos <= k < pos + len(t)]
+        parts.append(styled_html(t, st, mine))
+        pos += len(t)
+    return ''.join(parts + [h for k, h in marks if k >= pos])
 
 
 VOCAB = Counter()   # words seen in the sources, used to decide line-end hyphens
@@ -2514,6 +2535,55 @@ def cover_image():
 
 
 # --------------------------------------------------------------------------
+# Page numbers: a page-break marker goes where each page of the imaginary
+# printed edition (PAGE_CHARS) begins, and the page list in the navigation
+# lets a reader show "Page 57 of 341", the same on every screen.
+# --------------------------------------------------------------------------
+
+class Pager:
+    """The pages of one chapter, numbered from `first`. Each method takes the
+    next piece of the chapter and returns the page-break markers that go in
+    it. The number of pages a chapter takes does not depend on `first`."""
+
+    def __init__(self, first):
+        self.next, self.used = first, None   # used: characters' worth of the page filled so far
+        self.pages = []                      # the numbers of the pages begun
+
+    def new_page(self):
+        n = self.next
+        self.next += 1
+        self.used = 0.0
+        self.pages.append(n)
+        return f'<span epub:type="pagebreak" role="doc-pagebreak" id="page{n}" aria-label="{n}"></span>'
+
+    def block(self, lines, keep=0.0):
+        """Something `lines` lines tall that is not split across pages (a
+        heading, a table row, a picture), and `keep` lines that must follow it
+        on the same page: its marker if it starts a page, else ''."""
+        cost = lines * LINE_CHARS
+        full = self.used is None or self.used and self.used + cost + keep * LINE_CHARS > PAGE_CHARS
+        mark = self.new_page() if full else ''
+        self.used += min(cost, PAGE_CHARS)
+        return mark
+
+    def text(self, text, size=1.0):
+        """Running text in type `size` times the body's: (offset, marker) of
+        each page that begins in it, always at the start of a word."""
+        marks, end = [], 0
+        for w in re.finditer(r'\S+', text):
+            cost = (w.end() - end) * size * size   # smaller type: more of it on a page
+            if self.used is None or self.used and self.used + cost > PAGE_CHARS:
+                marks.append((w.start(), self.new_page()))
+            self.used += cost
+            end = w.end()
+        return marks
+
+    def heading(self, text, size=1.12):
+        """A heading, kept with the first two lines of what follows it."""
+        return self.block(size * max(1, math.ceil(len(text) * size / LINE_CHARS)) + 2, keep=2)
+
+
+# --------------------------------------------------------------------------
 # XHTML
 # --------------------------------------------------------------------------
 
@@ -2584,7 +2654,10 @@ def xhtml(title, body, css='style.css'):
 MARK_TAIL = re.compile(r'\d(\s?(?:\(\w\)|\*{1,3})+)$')   # the note mark(s) after a figure
 
 
-def table_html(t):
+def table_html(t, marks=None):
+    """marks: the page-break marker of each body row, by row number, and of
+    the headings (-1); it goes in the row's first cell."""
+    marks = marks or {}
     # In a typed table (t.typed) a figure's note mark hangs to the right of its
     # column, so that the digits line up: the column is padded by the widest
     # mark, and each mark is set in a box of no width.
@@ -2606,7 +2679,8 @@ def table_html(t):
                 cls = f' class="{" ".join(cls)}"' if cls else ''
                 if hang.get(c1):   # centred over the figures, not their marks
                     cls += f' style="padding-right: {0.45 + 0.4 * hang[c1]:.2f}em"'
-                cells.append(f'<th{span}{cls}>{to_html(toks)}</th>')
+                lead = marks.get(-1, '') if k == 0 and not cells else ''
+                cells.append(f'<th{span}{cls}>{lead}{to_html(toks)}</th>')
             out.append('<tr>' + ''.join(cells) + '</tr>')
         out.append('</thead>')
     out.append('<tbody>')
@@ -2625,7 +2699,9 @@ def table_html(t):
                 m = MARK_TAIL.search(plain(toks))
                 if m:
                     mark, toks = cut_prefix(toks, m.start(1)), head_of(toks, m.start(1))
-            cells.append(f'<td{attr}>{to_html(toks)}' + (f'<span class="hang">{to_html(mark)}</span>' if mark else '') + '</td>')
+            lead = marks.get(r, '') if c == 0 else ''
+            cells.append(f'<td{attr}>{lead}{to_html(toks)}' +
+                         (f'<span class="hang">{to_html(mark)}</span>' if mark else '') + '</td>')
         out.append(('<tr class="gap">' if r in t.gaps else '<tr>') + ''.join(cells) + '</tr>')
     out.append('</tbody>\n</table>')
     return '\n'.join(out)
@@ -2644,21 +2720,29 @@ def title_case(text):
     return re.sub(r"[A-Za-z][A-Za-z'\u2019]*", word, text)
 
 
-def chapter_html(ch, images):
-    """Render one chapter; wide tables are added to `images` as PNGs."""
-    slug, parts, sub = ch['slug'], [f'<section epub:type="chapter" id="c-{ch["slug"]}">',
-                                     f'<h1>{esc(ch["title"])}</h1>'], []
+def chapter_html(ch, images, first=1):
+    """Render one chapter, its pages numbered from `first`; wide tables are
+    added to `images` as PNGs. Returns the XHTML, the headings for the
+    contents as (id, label) and the numbers of the chapter's pages."""
+    slug, pager, sub = ch['slug'], Pager(first), []
+    mark = pager.new_page()
+    title_lines = max(1, math.ceil(len(ch['title']) * 1.5 / LINE_CHARS))
+    pager.used += LINE_CHARS * (1.5 * title_lines + 4)   # the title, in large type, and the space around it
+    parts = [f'<section epub:type="chapter" id="c-{slug}">', f'<h1>{mark}{esc(ch["title"])}</h1>']
     if slug in EDNOTES:
-        parts.append(f'<p class="ednote">{esc(EDNOTES[slug])}</p>')
+        parts.append(f'<p class="ednote">{to_html([(EDNOTES[slug], "")], pager.text(EDNOTES[slug], 0.88))}</p>')
     for k, b in enumerate(ch['blocks']):
         t = b['t']
         if t == 'p' and b.get('cls') == 'quote':   # consecutive ones make one quotation
             quote = [x.get('cls') == 'quote' for x in ch['blocks'][max(k - 1, 0):k + 2]]
-            parts.append(('<blockquote>' if k == 0 or not quote[0] else '') + f'<p>{to_html(b["tok"])}</p>' +
+            marks = pager.text(plain(b['tok']))
+            parts.append(('<blockquote>' if k == 0 or not quote[0] else '') + f'<p>{to_html(b["tok"], marks)}</p>' +
                          ('</blockquote>' if not quote[-1] or k + 1 == len(ch['blocks']) else ''))
         elif t == 'p':
             cls = f' class="{b["cls"]}"' if b.get('cls') else ''
-            parts.append(f'<p{cls}>{to_html(b["tok"])}</p>')
+            small = b.get('cls') in ('small', 'tsrc', 'tnote')
+            marks = pager.text(plain(b['tok']), 0.88 if small else 1)
+            parts.append(f'<p{cls}>{to_html(b["tok"], marks)}</p>')
         elif t == 'h2':
             hid = f'h-{slug}-{k}'
             text = plain(b['tok'])
@@ -2669,46 +2753,66 @@ def chapter_html(ch, images):
                 sub.append((hid, b.get('toc') or (title_case(text) if text.isupper() else text)))
             if listed and slug in ESSAYS:
                 cls = 'essay'
+            if cls == 'essay':   # an essay starts a page (h2.essay in the CSS)
+                mark = pager.new_page() + pager.heading(text, 1.3)
+            else:
+                mark = pager.heading(text, 1.12 if h == 'h2' else 1)
             cls = f' class="{cls}"' if cls else ''
-            parts.append(f'<{h} id="{hid}"{cls}>{to_html(b["tok"])}</{h}>')
+            parts.append(f'<{h} id="{hid}"{cls}>{mark}{to_html(b["tok"])}</{h}>')
         elif t == 'li':
-            paras = [f'<p class="first"><span class="mk">{esc(b["marker"])} </span>{to_html(b["paras"][0])}</p>']
-            for i, p in enumerate(b['paras'][1:], 1):   # a quotation, a centred line or '* * *' inside the item
+            def para(i, p):   # a quotation, a centred line or '* * *' inside the item
                 cls = next((c for c in ('quote', 'center', 'sep') if i in b.get(c + 's', ())), '')
-                paras.append('<p class="sep">*\u2003*\u2003*</p>' if cls == 'sep' else
-                             f'<p class="{cls}">{to_html(p)}</p>' if cls else f'<p>{to_html(p)}</p>')
+                if cls == 'sep':
+                    return f'<p class="sep">{pager.block(2)}*\u2003*\u2003*</p>'
+                body = to_html(p, pager.text(plain(p)))
+                return f'<p class="{cls}">{body}</p>' if cls else f'<p>{body}</p>'
+            first_para = to_html(b['paras'][0], pager.text(plain(b['paras'][0])))
+            paras = [f'<p class="first"><span class="mk">{esc(b["marker"])} </span>{first_para}</p>']
+            paras += [para(i, p) for i, p in enumerate(b['paras'][1:], 1)]
             parts.append(f'<div class="li lv{min(b.get("level", 0), 1)}">' + ''.join(paras) + '</div>')
         elif t == 'sep':
-            parts.append('<p class="sep">*\u2003*\u2003*</p>')
+            parts.append(f'<p class="sep">{pager.block(2)}*\u2003*\u2003*</p>')
         elif t == 'img':
             nth = sum(n.startswith(slug + '-photo') for n in images) + 1
             name = f'{slug}-photo{nth}.jpg'
             images[name] = photo_bytes(*b['src'])
             alt = PHOTOS.get((slug, nth), 'Photograph')
-            parts.append(f'<div class="photo"><img src="../images/{name}" alt="{esc(alt)}"/></div>')
+            half_page = PAGE_CHARS / LINE_CHARS / 2
+            parts.append(f'<div class="photo">{pager.block(half_page)}'
+                         f'<img src="../images/{name}" alt="{esc(alt)}"/></div>')
         elif t == 'sig':
             lines = '<br/>'.join(esc(x) for x in b['lines'])
             date = f'<p class="date">{esc(b["date"])}</p>' if b['date'] else ''
-            parts.append(f'<div class="sig">{date}<p class="name">{lines}</p></div>')
+            mark = pager.block(len(b['lines']) + bool(b['date']) + 1.5)
+            parts.append(f'<div class="sig">{mark}{date}<p class="name">{lines}</p></div>')
         elif t == 'table':
             tb = b['table']
             if tb.wide:
                 name = f'{slug}-table{sum(n.startswith(slug + "-table") for n in images) + 1}.png'
                 images[name] = png_bytes(table_image(tb))
-                parts.append(f'<div class="tableimg"><img src="../images/{name}" alt="{esc("Table: " + tb.plain_text())}"/></div>')
-            else:
-                parts.append(table_html(tb))
+                mark = pager.block(min(PAGE_CHARS / LINE_CHARS, 0.8 * (len(tb.header) + len(tb.rows)) + 2))
+                parts.append(f'<div class="tableimg">{mark}<img src="../images/{name}" '
+                             f'alt="{esc("Table: " + tb.plain_text())}"/></div>')
+            else:   # a row is not split; the headings stay with the first two rows
+                marks = {-1: pager.block(0.85 * len(tb.header) + 1, keep=2)} if tb.header else {}
+                for r, row in enumerate(tb.rows):
+                    width = len(' '.join(plain(c).strip() for c in row)) * 0.85 / LINE_CHARS
+                    marks[r] = pager.block(0.85 * max(1, math.ceil(width)) + 0.7 * (r in tb.gaps) +
+                                           (not tb.header and r == 0))
+                pager.used += LINE_CHARS   # the space below the table
+                parts.append(table_html(tb, marks))
             for n in tb.notes:   # a table's own notes stay right below it, as in the source
-                parts.append(f'<p class="tnote" id="{n["id"]}">{esc(n["marker"])} {to_html(n["tok"])}</p>')
+                marks = pager.text(plain(n['tok']), 0.88)
+                parts.append(f'<p class="tnote" id="{n["id"]}">{esc(n["marker"])} {to_html(n["tok"], marks)}</p>')
     notes = [n for n in ch['notes'] if not isinstance(n['scope'], dict)]
     if notes:
-        parts.append('<section class="notes">\n<h2>Notes</h2>')
+        parts.append(f'<section class="notes">\n<h2>{pager.block(4, keep=2)}Notes</h2>')
         for n in notes:
             back = f'<a href="#r-{n["id"]}-1">{esc(n["marker"])}</a>' if n['refs'] else esc(n['marker'])
-            parts.append(f'<p id="{n["id"]}">{back} {to_html(n["tok"])}</p>')
+            parts.append(f'<p id="{n["id"]}">{back} {to_html(n["tok"], pager.text(plain(n["tok"]), 0.9))}</p>')
         parts.append('</section>')
     parts.append('</section>')
-    return xhtml(ch['title'], '\n'.join(parts), '../style.css'), sub
+    return xhtml(ch['title'], '\n'.join(parts), '../style.css'), sub, pager.pages
 
 
 # --------------------------------------------------------------------------
@@ -2716,11 +2820,19 @@ def chapter_html(ch, images):
 # --------------------------------------------------------------------------
 
 def write_epub(chapters, out_path):
-    images, docs, toc = {}, [], []
+    """Package the chapters. A chapter's 'skip' is the number of pages, in the
+    full book, of the chapters left out (--only) right before it, so that its
+    pages have the same numbers as in the full book."""
+    images, docs, toc, pages, counts, first = {}, [], [], [], [], 1
     for i, ch in enumerate(chapters, 1):
-        body, sub = chapter_html(ch, images)
-        docs.append((f'text/ch{i}.xhtml', body))
-        toc.append((f'text/ch{i}.xhtml', ch['title'], sub))
+        href = f'text/ch{i}.xhtml'
+        first += ch.get('skip', 0)
+        body, sub, numbers = chapter_html(ch, images, first)
+        first += len(numbers)
+        docs.append((href, body))
+        toc.append((href, ch['title'], sub))
+        pages += [(f'{href}#page{n}', n) for n in numbers]
+        counts.append(len(numbers))
     book_id = 'urn:uuid:' + str(uuid.uuid5(uuid.NAMESPACE_URL, SITE + '#' + TITLE))
     modified = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
@@ -2729,7 +2841,9 @@ def write_epub(chapters, out_path):
         inner = ''.join(f'<li><a href="{href}#{hid}">{esc(t)}</a></li>' for hid, t in sub)
         items.append(f'<li><a href="{href}">{esc(title)}</a>' + (f'<ol>{inner}</ol>' if inner else '') + '</li>')
     nav = xhtml('Contents', '<nav epub:type="toc" id="toc">\n<h1>Contents</h1>\n<ol>\n' + '\n'.join(items) +
-                '\n</ol>\n</nav>\n<nav epub:type="landmarks" hidden="hidden">\n<ol>\n'
+                '\n</ol>\n</nav>\n<nav epub:type="page-list" id="page-list" hidden="hidden">\n<ol>\n' +
+                '\n'.join(f'<li><a href="{src}">{n}</a></li>' for src, n in pages) + '\n</ol>\n</nav>\n'
+                '<nav epub:type="landmarks" hidden="hidden">\n<ol>\n'
                 '<li><a epub:type="cover" href="cover.xhtml">Cover</a></li>\n'
                 '<li><a epub:type="toc" href="nav.xhtml#toc">Contents</a></li>\n'
                 f'<li><a epub:type="bodymatter" href="{docs[0][0]}">Start</a></li>\n</ol>\n</nav>')
@@ -2746,20 +2860,29 @@ def write_epub(chapters, out_path):
                          '<h2>Shareholder Letters</h2>\n' + rows +
                          ('<h2>Appendix</h2>\n' + '\n'.join(rest) + '\n' if rest else '') + '</section>')
         nav = nav.replace('<a epub:type="toc" href="nav.xhtml#toc">', '<a epub:type="toc" href="contents.xhtml">')
-    points, order = [], 0
+    # The NCX numbers its entries and its pages together, in reading order.
+    where = {}
+    for d, (href, body) in enumerate(docs):
+        where[href] = (d, -1)
+        where.update({f'{href}#{m.group(1)}': (d, m.start()) for m in re.finditer(r'\sid="([^"]+)"', body)})
+    targets = {href for href, _, _ in toc} | {f'{href}#{hid}' for href, _, sub in toc for hid, _ in sub}
+    order = {src: k for k, src in enumerate(sorted(targets | {src for src, _ in pages}, key=where.get), 1)}
+    points = []
     for href, title, sub in toc:
-        order += 1
-        kids = ''
-        for hid, t in sub:
-            order += 1
-            kids += (f'<navPoint id="np{order}" playOrder="{order}"><navLabel><text>{esc(t)}</text></navLabel>'
-                     f'<content src="{href}#{hid}"/></navPoint>')
-        points.append(f'<navPoint id="np{order - len(sub)}" playOrder="{order - len(sub)}"><navLabel><text>'
+        kids = ''.join(f'<navPoint id="np{order[href + "#" + hid]}" playOrder="{order[href + "#" + hid]}">'
+                       f'<navLabel><text>{esc(t)}</text></navLabel><content src="{href}#{hid}"/></navPoint>'
+                       for hid, t in sub)
+        points.append(f'<navPoint id="np{order[href]}" playOrder="{order[href]}"><navLabel><text>'
                       f'{esc(title)}</text></navLabel><content src="{href}"/>{kids}</navPoint>')
     ncx = ('<?xml version="1.0" encoding="utf-8"?>\n<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">\n'
            f'<head><meta name="dtb:uid" content="{book_id}"/><meta name="dtb:depth" content="2"/>'
-           '<meta name="dtb:totalPageCount" content="0"/><meta name="dtb:maxPageNumber" content="0"/></head>\n'
-           f'<docTitle><text>{esc(TITLE)}</text></docTitle>\n<navMap>\n' + '\n'.join(points) + '\n</navMap>\n</ncx>\n')
+           f'<meta name="dtb:totalPageCount" content="{len(pages)}"/>'
+           f'<meta name="dtb:maxPageNumber" content="{pages[-1][1] if pages else 0}"/></head>\n'
+           f'<docTitle><text>{esc(TITLE)}</text></docTitle>\n<navMap>\n' + '\n'.join(points) + '\n</navMap>\n'
+           '<pageList><navLabel><text>Pages</text></navLabel>\n' +
+           '\n'.join(f'<pageTarget id="pt{n}" type="normal" value="{n}" playOrder="{order[src]}"><navLabel>'
+                     f'<text>{n}</text></navLabel><content src="{src}"/></pageTarget>' for src, n in pages) +
+           '\n</pageList>\n</ncx>\n')
     cover = xhtml('Cover', f'<div class="cover"><img src="images/cover.png" alt="{esc(TITLE)} by {esc(AUTHOR)}"/></div>')
 
     manifest = ['<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>',
@@ -2810,7 +2933,7 @@ def write_epub(chapters, out_path):
         files += [('OEBPS/images/' + name, data) for name, data in images.items()]
         for name, data in files:
             z.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
-    return docs, images
+    return docs, images, counts
 
 
 # --------------------------------------------------------------------------
@@ -2849,6 +2972,8 @@ def code_fingerprint(*funcs):
             codes += [c for c in code.co_consts if inspect.iscode(c)]
             for name in code.co_names:
                 v = globals().get(name)
+                if callable(v):   # a cached function: its code (its repr has an address)
+                    v = inspect.unwrap(v)
                 if name in seen or v is None or inspect.ismodule(v):
                     continue
                 if inspect.isfunction(v) or inspect.isclass(v):
@@ -2957,6 +3082,42 @@ def check(chapters, docs, sources, paths):
     return ok
 
 
+def convert(slug, title, path):
+    """A chapter from its downloaded source."""
+    if path.endswith('.pdf'):
+        blocks, notes = parse_pdf(path)
+    else:
+        blocks, notes = parse_html(open(path, 'rb').read())
+    if slug in LETTER_STARTS:
+        b = next(b for b in blocks if b['t'] == 'p' and LETTERHEAD_RE.match(plain(b['tok']).strip()))
+        b.update(t='h2', cls='essay', toc=LETTER_STARTS[slug], tok=restyle(b['tok'], 'b'))
+    link_notes(slug, blocks, notes)
+    return {'slug': slug, 'title': title, 'blocks': blocks, 'notes': notes}
+
+
+def page_count_file(path, stamp):
+    """Where the number of pages of the chapter from `path` is kept, for a build
+    with --only to number its pages as the full book does. `stamp` is a
+    fingerprint of the converter and of the edition's hyphenation vocabulary."""
+    return f'{path}.{stamp}.pages'
+
+
+def page_count(slug, title, path, stamp):
+    """The number of pages of a chapter left out with --only: kept from an
+    earlier build, or else counted by converting the chapter."""
+    name = page_count_file(path, stamp)
+    if os.path.exists(name) and os.path.getmtime(name) >= os.path.getmtime(path):
+        with open(name) as f:
+            return int(f.read())
+    print(f'Counting the pages of {title} ...')
+    logged = len(HYPHEN_LOG)
+    _, _, numbers = chapter_html(convert(slug, title, path), {})
+    del HYPHEN_LOG[logged:]   # the summary is of the chapters built
+    with open(name, 'w') as f:
+        f.write(str(len(numbers)))
+    return len(numbers)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--cache', default=os.path.expanduser('~/.cache/buffett-epub'),
@@ -2986,31 +3147,29 @@ def main():
         paths[slug] = download(url, os.path.join(args.cache, slug + os.path.splitext(url)[1]))
         sources[slug] = cached_source_text(paths[slug])   # vocabulary comes from the whole edition
     build_vocab(sources.values())
+    # Taken before any chapter is converted (HYPHEN_LOG is empty), so the same in every build of the edition.
+    stamp = code_fingerprint(convert, chapter_html)
 
-    chapters = []
-    for slug, title, url in CHAPTERS:
-        if only and slug not in only:
+    last = max(k for k, c in enumerate(CHAPTERS) if not only or c[0] in only)
+    chapters, skip = [], 0
+    for slug, title, url in CHAPTERS[:last + 1]:
+        if only and slug not in only:   # its pages still count, as in the full book
+            skip += page_count(slug, title, paths[slug], stamp)
             continue
         print(f'Converting {title} ...')
-        path = paths[slug]
-        if path.endswith('.pdf'):
-            blocks, notes = parse_pdf(path)
-        else:
-            raw = open(path, 'rb').read()
-            blocks, notes = parse_html(raw)
-        if slug in LETTER_STARTS:
-            b = next(b for b in blocks if b['t'] == 'p' and LETTERHEAD_RE.match(plain(b['tok']).strip()))
-            b.update(t='h2', cls='essay', toc=LETTER_STARTS[slug], tok=restyle(b['tok'], 'b'))
-        link_notes(slug, blocks, notes)
-        chapters.append({'slug': slug, 'title': title, 'blocks': blocks, 'notes': notes})
-    docs, images = write_epub(chapters, args.out)
+        chapters.append(convert(slug, title, paths[slug]) | {'skip': skip})
+        skip = 0
+    docs, images, counts = write_epub(chapters, args.out)
+    for ch, n in zip(chapters, counts):
+        with open(page_count_file(paths[ch['slug']], stamp), 'w') as f:
+            f.write(str(n))
     if args.dump:
         os.makedirs(args.dump, exist_ok=True)
         for ch, (_, doc) in zip(chapters, docs):
             with open(os.path.join(args.dump, ch['slug'] + '.xhtml'), 'w', encoding='utf-8') as f:
                 f.write(doc)
     tables = [b['table'] for ch in chapters for b in ch['blocks'] if b['t'] == 'table']
-    print(f'Wrote {args.out}: {len(chapters)} chapters, {sum(not t.wide for t in tables)} HTML tables, '
+    print(f'Wrote {args.out}: {len(chapters)} chapters, {sum(counts)} pages, {sum(not t.wide for t in tables)} HTML tables, '
           f'{sum("-table" in n for n in images)} tables as images, '
           f'{sum("-photo" in n for n in images)} photograph(s), {sum(len(ch["notes"]) for ch in chapters)} footnotes')
     joined = [h for h in HYPHEN_LOG if h.endswith('joined')]
