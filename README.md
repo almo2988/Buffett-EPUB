@@ -1,12 +1,17 @@
-# Buffett Essentials EPUB
+# Buffett EPUB
 
 A Python script that builds Warren Buffett's shareholder letters as an EPUB for
 Kindle and other e-readers, from the documents Berkshire Hathaway publishes on
 [berkshirehathaway.com](https://www.berkshirehathaway.com/). It builds either
 of two books:
 
-- **Buffett Essentials: Selected Letters**, the Owner's Manual and five letters
-- **Buffett Complete: Shareholder Letters 1977–2025**, every letter on the site
+| Book | Contents | Size |
+| --- | --- | --- |
+| **Buffett Essentials: Selected Letters** (the default) | The Owner's Manual in three editions and five selected letters: 8 chapters | about 1 MB |
+| **Buffett Complete: Shareholder Letters 1977–2025** | Every letter on the site, 49 in all, with the Owner's Manual in three editions as an appendix: 52 chapters | about 12 MB |
+
+Both are built by the same script, with the same handling of tables, notes and
+headings, so a letter reads the same in either book.
 
 This repository does not contain the books. The script downloads the text from
 Berkshire's website when you run it and builds the EPUB on your computer.
@@ -70,7 +75,7 @@ which accepts EPUB files.
 The Owner's Manual and the shareholder letters are copyrighted by Warren E.
 Buffett. Berkshire Hathaway's [website terms](https://www.berkshirehathaway.com/disclaimer.html)
 prohibit reproducing or distributing material from the site without written
-permission, so please don't share the EPUB you build. It is for your own
+permission, so please don't share the EPUBs you build. They are for your own
 reading.
 
 This project is not affiliated with or endorsed by Warren Buffett or
