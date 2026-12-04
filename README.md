@@ -29,8 +29,7 @@ give me both EPUB files from its output folder. Tell me if the build reports
 any missing text.
 ```
 
-The full book takes about five minutes the first time, most of it spent
-downloading the letters.
+Building both books takes about four minutes.
 
 The same prompt can also work in a regular Claude chat, but only if Claude can
 run code there and reach the internet. That means turning on file creation
